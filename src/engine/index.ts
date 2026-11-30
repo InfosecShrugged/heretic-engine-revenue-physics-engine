@@ -17,5 +17,5 @@ export { runBanded, resolveInputs } from './banded';
 export type { Scenario } from './banded';
 export * from './contract';
 // Services + recurring revenue motion (separate from computeModel; see docs/REVENUE-MOTION.md).
-export { computeRevenueMotion, checkGates, validateMotionInputs } from './motion';
+export { computeRevenueMotion, checkGates, validateMotionInputs, runScenarios, applyScenario, DEFAULT_SCENARIOS } from './motion';
 export type * from './motion';

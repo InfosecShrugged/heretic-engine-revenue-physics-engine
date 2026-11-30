@@ -138,9 +138,40 @@ export interface HoursMix {
   advisory: number;
 }
 
+/** Where incidents come from (shares 0–1, summing to 1). */
+export interface SourceSplit {
+  panel: number;
+  partner: number;
+  existingClient: number;
+  direct: number;
+}
+export type IncidentSource = keyof SourceSplit;
+export const INCIDENT_SOURCES: IncidentSource[] = ['panel', 'partner', 'existingClient', 'direct'];
+
+/**
+ * Optional month-to-month variance of a service line's engagements. Either a
+ * coefficient of variation (standard deviation / expected engagements), or low and
+ * high monthly engagement counts read as the 10th and 90th percentiles.
+ */
+export type ServiceVariance =
+  | { cv: number }
+  | { lowEngagementsPerMonth: Series; highEngagementsPerMonth: Series };
+
 export interface ServiceLine {
   id: string;
-  engagementsPerMonth: Series;
+  /** Engagements per month. Required unless incidentsPerMonth is given. */
+  engagementsPerMonth?: Series;
+  /** Emergency IR driver: incidents coming in per month. With it, engagements = incidents × acceptanceRate. */
+  incidentsPerMonth?: Series;
+  /** Share of incoming incidents taken on (0–1). Required with incidentsPerMonth. */
+  acceptanceRate?: number;
+  /**
+   * Where the work comes from. Revenue is reported by source. When set, the line's
+   * channel.directShare must equal direct + existingClient (panel and partner are partner-sourced).
+   */
+  sourceSplit?: SourceSplit;
+  /** Optional variance; off by default. Adds low/expected/high revenue bands to the result. */
+  variance?: ServiceVariance;
   hoursPerEngagement: number;
   hoursMix: HoursMix;
   /**
@@ -226,7 +257,27 @@ export interface MotionInputs {
   gates: Gate[];
   /** ARR of the largest known client accounts (in inputCurrency). When given, the exit view uses these instead of the model estimate. */
   knownLargestAccountsARR?: Price[];
+  /** Low and high scenario adjustments for runScenarios. Missing ones use DEFAULT_SCENARIOS. */
+  scenarios?: { low?: ScenarioAdjust; high?: ScenarioAdjust };
 }
+
+/**
+ * One scenario's adjustments, applied to every line.
+ * newUnits multiplies every new-unit series (new clients, subscribers, accounts, partners,
+ * engagements and incidents). renewal multiplies renewal rates and churn multiplies monthly
+ * churn rates (both capped at 1). prices picks the low, mid or high end of every price range.
+ */
+export interface ScenarioAdjust {
+  newUnits?: number;
+  renewal?: number;
+  churn?: number;
+  prices?: 'low' | 'mid' | 'high';
+}
+
+export const DEFAULT_SCENARIOS: { low: Required<ScenarioAdjust>; high: Required<ScenarioAdjust> } = {
+  low: { newUnits: 0.8, renewal: 0.95, churn: 1.25, prices: 'low' },
+  high: { newUnits: 1.2, renewal: 1.05, churn: 0.8, prices: 'high' },
+};
 
 /**
  * Actual values per month, keyed 'YYYY-MM'. Business-wide metrics by name; per-line
@@ -253,6 +304,43 @@ export interface LineMonth {
   subUnits?: number;
   demandHours?: number;
   servedHours?: number;
+  /** Services: hours of demand not served for lack of capacity, and the revenue they would have earned. */
+  lostHours?: number;
+  lostRevenue?: number;
+  /** Services with incidentsPerMonth: incidents coming in (before acceptance). */
+  incidents?: number;
+  /** Services: engagements demanded (accepted incidents + cross-sell arrivals). */
+  demandEngagements?: number;
+  /** Services with sourceSplit: revenue by source. */
+  bySource?: Record<IncidentSource, number>;
+}
+
+/** A service line that lost hours in a month because capacity ran out. */
+export interface SqueezeEntry {
+  line: string;
+  lostHours: number;
+  lostRevenue: number;
+}
+
+export interface Band {
+  low: number;
+  expected: number;
+  high: number;
+}
+
+/** Low/expected/high revenue for one quarter or year. */
+export interface BandPeriod extends Band {
+  period: string; // 'YYYY-Qn' or 'YYYY'
+  /** Per service line with variance. */
+  lines: Record<string, Band>;
+}
+
+export interface RevenueBands {
+  /** The percentiles low and high stand for. */
+  percentiles: [number, number];
+  method: string;
+  quarters: BandPeriod[];
+  years: BandPeriod[];
 }
 
 export interface MotionMonth {
@@ -279,6 +367,10 @@ export interface MotionMonth {
   serviceDemandHours: number;
   servedHours: number;
   unservedHours: number;
+  /** Service lines that lost hours this month (empty when demand fit capacity). */
+  squeeze: SqueezeEntry[];
+  /** Revenue by incident source, summed over service lines with a sourceSplit. */
+  bySource: Record<IncidentSource, number>;
   /** Served hours (retainer + services) over all hours of billable people. */
   utilisation: number;
   deliveryCost: number;
@@ -359,12 +451,17 @@ export interface MotionResult {
   exit: ExitView;
   gates: GateResult[];
   opening: { mrr: number; arr: number };
+  /** Present only when at least one service line has variance. */
+  bands?: RevenueBands;
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const EPS = 1e-9;
+/** z-score of the 90th percentile of a normal distribution: bands run from P10 to P90. */
+const Z_P90 = 1.2815515655446004;
+const emptySources = (): Record<IncidentSource, number> => ({ panel: 0, partner: 0, existingClient: 0, direct: 0 });
 
 export function monthLabel(start: string, offset: number): string {
   const [y, m] = start.split('-').map(Number);
@@ -514,6 +611,32 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
   for (const s of sv.lines) {
     const w = `service:${s.id}`;
     if (!(s.hoursPerEngagement > 0)) errs.push(`${w}.hoursPerEngagement must be > 0`);
+    if (s.incidentsPerMonth !== undefined) {
+      share(s.acceptanceRate, `${w}.acceptanceRate (required with incidentsPerMonth)`);
+      if (s.engagementsPerMonth !== undefined) errs.push(`${w}: give engagementsPerMonth or incidentsPerMonth, not both`);
+    } else if (s.engagementsPerMonth === undefined) {
+      errs.push(`${w}: engagementsPerMonth or incidentsPerMonth is required`);
+    } else if (s.acceptanceRate !== undefined) {
+      errs.push(`${w}.acceptanceRate only applies with incidentsPerMonth`);
+    }
+    if (s.sourceSplit) {
+      const sp = s.sourceSplit;
+      for (const k of INCIDENT_SOURCES) share(sp[k], `${w}.sourceSplit.${k}`);
+      if (Math.abs(INCIDENT_SOURCES.reduce((a, k) => a + (sp[k] || 0), 0) - 1) > 1e-6) errs.push(`${w}.sourceSplit must sum to 1`);
+      else if (s.channel && Math.abs(s.channel.directShare - (sp.direct + sp.existingClient)) > 1e-6) {
+        errs.push(`${w}.channel.directShare must equal sourceSplit.direct + sourceSplit.existingClient (${sp.direct + sp.existingClient})`);
+      }
+    }
+    if (s.variance) {
+      const v = s.variance as Partial<{ cv: number; lowEngagementsPerMonth: Series; highEngagementsPerMonth: Series }>;
+      if (v.cv !== undefined) nonNeg(v.cv, `${w}.variance.cv`);
+      else if (v.lowEngagementsPerMonth === undefined || v.highEngagementsPerMonth === undefined) errs.push(`${w}.variance needs cv, or both lowEngagementsPerMonth and highEngagementsPerMonth`);
+      else {
+        for (let m = 0; m < inputs.months; m++) {
+          if (at(v.highEngagementsPerMonth, m) < at(v.lowEngagementsPerMonth, m)) { errs.push(`${w}.variance: high below low in month ${m + 1}`); break; }
+        }
+      }
+    }
     const mx = s.hoursMix;
     if (!mx) errs.push(`${w}.hoursMix is required`);
     else {
@@ -544,6 +667,12 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
     }
   }
   for (const [i, p] of (inputs.knownLargestAccountsARR || []).entries()) price(p, `knownLargestAccountsARR[${i}]`);
+  for (const which of ['low', 'high'] as const) {
+    const a = inputs.scenarios?.[which];
+    if (!a) continue;
+    for (const k of ['newUnits', 'renewal', 'churn'] as const) if (a[k] !== undefined) nonNeg(a[k], `scenarios.${which}.${k}`);
+    if (a.prices !== undefined && !['low', 'mid', 'high'].includes(a.prices)) errs.push(`scenarios.${which}.prices must be 'low', 'mid' or 'high'`);
+  }
   return errs;
 }
 
@@ -687,6 +816,11 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
   const cashSchedule = new Array(N).fill(0);
   const serviceCash = new Map(sv.lines.map((s) => [`service:${s.id}`, new Array(N).fill(0)]));
   const monthly: MotionMonth[] = [];
+  // Per-month band inputs for service lines with variance: expected (served) revenue,
+  // unconstrained demand revenue, its standard deviation, and the capacity ceiling.
+  interface BandMonth { expected: number; demand: number; sd: number; ceiling: number }
+  const bandData = new Map<string, BandMonth[]>();
+  for (const s of sv.lines) if (s.variance) bandData.set(`service:${s.id}`, new Array(N));
 
   for (let m = 0; m < N; m++) {
     const label = labels[m];
@@ -762,23 +896,52 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
     const retainerServed = Math.min(retainerHours, available);
     let remaining = available - retainerServed;
     let serviceDemand = 0, serviceServed = 0;
+    const squeeze: SqueezeEntry[] = [];
+    const bySource = emptySources();
     for (const s of sv.lines) {
       const ref = `service:${s.id}`;
       const arr = arrivals.get(ref)![m];
-      const demandHours = (at(s.engagementsPerMonth, m) + arr.total) * s.hoursPerEngagement;
+      const hpe = s.hoursPerEngagement;
+      // Emergency IR driver: engagements = incidents × acceptance rate.
+      const incidents = s.incidentsPerMonth !== undefined ? at(s.incidentsPerMonth, m) : undefined;
+      const baseEngagements = incidents !== undefined ? incidents * s.acceptanceRate! : at(s.engagementsPerMonth!, m);
+      const demandEngagements = baseEngagements + arr.total;
+      const demandHours = demandEngagements * hpe;
+      const hoursBefore = remaining;
       const served = Math.min(demandHours, remaining);
       remaining -= served;
       serviceDemand += demandHours;
       serviceServed += served;
-      const servedEngagements = served / s.hoursPerEngagement;
+      const servedEngagements = served / hpe;
       newUnits.set(ref, servedEngagements);
       // Fixed-price lines bill per engagement served; others bill hours at the blended rate.
-      const revenue = s.pricePerEngagement !== undefined
-        ? servedEngagements * P(s.pricePerEngagement, s.currency)
-        : served * blended(s.hoursMix);
+      const perEngagement = s.pricePerEngagement !== undefined ? P(s.pricePerEngagement, s.currency) : hpe * blended(s.hoursMix);
+      const revenue = servedEngagements * perEngagement;
+      const lostHours = demandHours - served;
+      const lostRevenue = (lostHours / hpe) * perEngagement;
+      if (lostHours > EPS) squeeze.push({ line: ref, lostHours, lostRevenue });
       const lag = s.paymentLagMonths || 0;
       if (m + lag < N) { cashSchedule[m + lag] += revenue; serviceCash.get(ref)![m + lag] += revenue; }
-      rows[ref] = mkRow(ref, false, revenue, 0, s.channel, served / s.hoursPerEngagement, { demandHours, servedHours: served });
+      const extra: Partial<LineMonth> = { demandHours, servedHours: served, lostHours, lostRevenue, demandEngagements };
+      if (incidents !== undefined) extra.incidents = incidents;
+      if (s.sourceSplit) {
+        const src = emptySources();
+        for (const k of INCIDENT_SOURCES) { src[k] = revenue * s.sourceSplit[k]; bySource[k] += src[k]; }
+        extra.bySource = src;
+      }
+      if (s.variance) {
+        const v = s.variance;
+        const sdEngagements = 'cv' in v
+          ? v.cv * demandEngagements
+          : (at(v.highEngagementsPerMonth, m) - at(v.lowEngagementsPerMonth, m)) / (2 * Z_P90);
+        bandData.get(ref)![m] = {
+          expected: revenue,
+          demand: demandEngagements * perEngagement,
+          sd: sdEngagements * perEngagement,
+          ceiling: (hoursBefore / hpe) * perEngagement,
+        };
+      }
+      rows[ref] = mkRow(ref, false, revenue, 0, s.channel, servedEngagements, extra);
     }
     for (const s of sv.lines) rows[`service:${s.id}`].cash = serviceCash.get(`service:${s.id}`)![m];
 
@@ -830,6 +993,7 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
       direct: sum(R.map((l) => l.direct)), partner: sum(R.map((l) => l.partner)), partnerFees: sum(R.map((l) => l.partnerFees)),
       billablePeople: people, availableHours: available, retainerHours, retainerHoursShortfall: retainerHours - retainerServed,
       serviceDemandHours: serviceDemand, servedHours: retainerServed + serviceServed, unservedHours: serviceDemand - serviceServed,
+      squeeze, bySource,
       utilisation: allHours > 0 ? (retainerServed + serviceServed) / allHours : 0,
       deliveryCost: people * loadedCost,
       retainerClients, individualSubscribers: tot('individual', (l) => l.units),
@@ -914,6 +1078,123 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
     },
     gates: checkGates({ monthly }, inputs.gates, actuals, asOfMonth),
     opening: { mrr: openingMRR, arr: openingMRR * 12 },
+    ...(bandData.size ? { bands: buildBands(monthly, bandData) } : {}),
+  };
+}
+
+/**
+ * Low / expected / high revenue per quarter and year.
+ *
+ * Months are treated as independent, so a period's standard deviation is the root of
+ * the summed monthly variances (a year's band is narrower, relative to its size, than
+ * a month's). Low and high are the 10th and 90th percentiles of a normal approximation
+ * on demand, clipped at zero and at the capacity left for that line each month.
+ * Lines without variance contribute their expected revenue to all three figures.
+ * Service lines are treated as independent of each other. Limits: a spike on one line
+ * is assumed not to take hours from lines served after it, and cross-sell follows
+ * expected engagements only.
+ */
+function buildBands(monthly: MotionMonth[], bandData: Map<string, Array<{ expected: number; demand: number; sd: number; ceiling: number }>>): RevenueBands {
+  const quarterOf = (month: string) => `${month.slice(0, 4)}-Q${Math.floor((Number(month.slice(5, 7)) - 1) / 3) + 1}`;
+  const build = (keyOf: (month: string) => string): BandPeriod[] => {
+    const keys: string[] = [];
+    const idx = new Map<string, number[]>();
+    monthly.forEach((row, i) => {
+      const k = keyOf(row.month);
+      if (!idx.has(k)) { idx.set(k, []); keys.push(k); }
+      idx.get(k)!.push(i);
+    });
+    return keys.map((period) => {
+      const months = idx.get(period)!;
+      const lines: Record<string, Band> = {};
+      let E = 0, D = 0, V = 0, C = 0;
+      for (const [ref, data] of bandData) {
+        let e = 0, d = 0, v = 0, c = 0;
+        for (const i of months) { const b = data[i]; e += b.expected; d += b.demand; v += b.sd * b.sd; c += b.ceiling; }
+        const spread = Z_P90 * Math.sqrt(v);
+        lines[ref] = { low: Math.max(0, Math.min(e, d - spread)), expected: e, high: Math.max(e, Math.min(d + spread, c)) };
+        E += e; D += d; V += v; C += c;
+      }
+      const total = sum(months.map((i) => monthly[i].revenue));
+      const other = total - E;
+      const spread = Z_P90 * Math.sqrt(V);
+      return {
+        period,
+        low: other + Math.max(0, Math.min(E, D - spread)),
+        expected: total,
+        high: other + Math.max(E, Math.min(D + spread, C)),
+        lines,
+      };
+    });
+  };
+  return {
+    percentiles: [10, 90],
+    method: 'Normal approximation on monthly engagement demand; months and lines independent; clipped at zero and at the capacity left for each line.',
+    quarters: build(quarterOf),
+    years: build((month) => month.slice(0, 4)),
+  };
+}
+
+/** Copy of the inputs with one scenario's adjustments applied. Pure. */
+export function applyScenario(inputs: MotionInputs, adjust: ScenarioAdjust): MotionInputs {
+  const out = JSON.parse(JSON.stringify(inputs)) as MotionInputs;
+  const k = adjust.newUnits ?? 1;
+  const ren = adjust.renewal ?? 1;
+  const ch = adjust.churn ?? 1;
+  const scale = (s: Series | undefined): Series | undefined => (s === undefined ? s : Array.isArray(s) ? s.map((x) => x * k) : s * k);
+  const cap = (x: number) => Math.min(1, x);
+  for (const r of out.retainers) { r.newClientsPerMonth = scale(r.newClientsPerMonth)!; r.renewalRate = cap(r.renewalRate * ren); }
+  for (const p of out.individualPlans) {
+    p.newSubscribersPerMonth = scale(p.newSubscribersPerMonth)!;
+    if (p.renewalRate !== undefined) p.renewalRate = cap(p.renewalRate * ren);
+    if (p.monthlyChurn !== undefined) p.monthlyChurn = cap(p.monthlyChurn * ch);
+  }
+  for (const p of out.enterprisePlans) { p.newAccountsPerMonth = scale(p.newAccountsPerMonth)!; p.monthlyChurn = cap(p.monthlyChurn * ch); }
+  for (const p of out.platforms) { p.newAccountsPerMonth = scale(p.newAccountsPerMonth)!; p.monthlyChurn = cap(p.monthlyChurn * ch); }
+  for (const p of out.partnerPrograms) { p.newPartnersPerMonth = scale(p.newPartnersPerMonth)!; p.renewalRate = cap(p.renewalRate * ren); }
+  for (const s of out.services.lines) {
+    s.engagementsPerMonth = scale(s.engagementsPerMonth);
+    s.incidentsPerMonth = scale(s.incidentsPerMonth);
+    if (s.variance && !('cv' in s.variance)) {
+      s.variance = { lowEngagementsPerMonth: scale(s.variance.lowEngagementsPerMonth)!, highEngagementsPerMonth: scale(s.variance.highEngagementsPerMonth)! };
+    }
+    if (s.engagementsPerMonth === undefined) delete s.engagementsPerMonth;
+    if (s.incidentsPerMonth === undefined) delete s.incidentsPerMonth;
+  }
+  // Price ranges: take the chosen end. Single-figure prices are unchanged.
+  const end = adjust.prices ?? 'mid';
+  if (end !== 'mid') {
+    const walk = (node: unknown): unknown => {
+      if (Array.isArray(node)) return node.map(walk);
+      if (node && typeof node === 'object') {
+        const o = node as Record<string, unknown>;
+        const keys = Object.keys(o);
+        if (keys.length === 2 && typeof o.low === 'number' && typeof o.high === 'number') return end === 'low' ? o.low : o.high;
+        for (const key of keys) o[key] = walk(o[key]);
+      }
+      return node;
+    };
+    walk(out);
+  }
+  return out;
+}
+
+export interface ScenarioRuns {
+  adjust: { low: ScenarioAdjust; high: ScenarioAdjust };
+  low: MotionResult;
+  base: MotionResult;
+  high: MotionResult;
+}
+
+/** Low, base and high runs from one inputs file. Base is the inputs as given. */
+export function runScenarios(inputs: MotionInputs, actuals: MotionActuals = {}, asOfMonth?: string): ScenarioRuns {
+  const low = { ...DEFAULT_SCENARIOS.low, ...(inputs.scenarios?.low || {}) };
+  const high = { ...DEFAULT_SCENARIOS.high, ...(inputs.scenarios?.high || {}) };
+  return {
+    adjust: { low, high },
+    low: computeRevenueMotion(applyScenario(inputs, low), actuals, asOfMonth),
+    base: computeRevenueMotion(inputs, actuals, asOfMonth),
+    high: computeRevenueMotion(applyScenario(inputs, high), actuals, asOfMonth),
   };
 }
 

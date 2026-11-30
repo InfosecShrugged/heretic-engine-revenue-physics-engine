@@ -26,7 +26,12 @@
     "crossSell": { "type": "array", "items": { "$ref": "#/$defs/crossSell" } },
     "startingMultiLineAccounts": { "type": "number", "minimum": 0, "description": "Client accounts already holding two or more lines at plan start." },
     "gates": { "type": "array", "items": { "$ref": "#/$defs/gate" } },
-    "knownLargestAccountsARR": { "type": "array", "items": { "$ref": "#/$defs/price" }, "description": "ARR of the largest known client accounts, in inputCurrency. Replaces the model's concentration estimate." }
+    "knownLargestAccountsARR": { "type": "array", "items": { "$ref": "#/$defs/price" }, "description": "ARR of the largest known client accounts, in inputCurrency. Replaces the model's concentration estimate." },
+    "scenarios": {
+      "type": "object", "additionalProperties": false,
+      "description": "Low and high scenario adjustments for the scenario run (npm run model -- <file> --scenarios, or automatic when this is set). Missing values use the engine defaults.",
+      "properties": { "low": { "$ref": "#/$defs/scenarioAdjust" }, "high": { "$ref": "#/$defs/scenarioAdjust" } }
+    }
   },
   "$defs": {
     "currency": { "enum": ["USD", "EUR"] },
@@ -174,10 +179,28 @@
         "lines": {
           "type": "array",
           "items": {
-            "type": "object", "additionalProperties": false, "required": ["id", "engagementsPerMonth", "hoursPerEngagement", "hoursMix", "channel"],
+            "type": "object", "additionalProperties": false, "required": ["id", "hoursPerEngagement", "hoursMix", "channel"],
+            "oneOf": [
+              { "required": ["engagementsPerMonth"], "not": { "anyOf": [{ "required": ["incidentsPerMonth"] }, { "required": ["acceptanceRate"] }] } },
+              { "required": ["incidentsPerMonth", "acceptanceRate"], "not": { "required": ["engagementsPerMonth"] } }
+            ],
             "properties": {
               "id": { "$ref": "#/$defs/id" },
-              "engagementsPerMonth": { "$ref": "#/$defs/series" },
+              "engagementsPerMonth": { "$ref": "#/$defs/series", "description": "Engagements per month. Give this, or incidentsPerMonth with acceptanceRate." },
+              "incidentsPerMonth": { "$ref": "#/$defs/series", "description": "Emergency IR driver: incidents coming in per month. Engagements = incidents x acceptanceRate." },
+              "acceptanceRate": { "$ref": "#/$defs/share", "description": "Share of incoming incidents taken on. Required with incidentsPerMonth." },
+              "sourceSplit": {
+                "type": "object", "additionalProperties": false, "required": ["panel", "partner", "existingClient", "direct"],
+                "description": "Where the work comes from; shares sum to 1. Revenue is reported by source. channel.directShare must equal direct + existingClient.",
+                "properties": { "panel": { "$ref": "#/$defs/share" }, "partner": { "$ref": "#/$defs/share" }, "existingClient": { "$ref": "#/$defs/share" }, "direct": { "$ref": "#/$defs/share" } }
+              },
+              "variance": {
+                "description": "Optional, off by default. Month-to-month variance of engagements: a coefficient of variation, or low and high monthly engagement counts read as the 10th and 90th percentiles. Adds low/expected/high revenue per quarter and year.",
+                "oneOf": [
+                  { "type": "object", "additionalProperties": false, "required": ["cv"], "properties": { "cv": { "type": "number", "minimum": 0 } } },
+                  { "type": "object", "additionalProperties": false, "required": ["lowEngagementsPerMonth", "highEngagementsPerMonth"], "properties": { "lowEngagementsPerMonth": { "$ref": "#/$defs/series" }, "highEngagementsPerMonth": { "$ref": "#/$defs/series" } } }
+                ]
+              },
               "hoursPerEngagement": { "type": "number", "exclusiveMinimum": 0 },
               "hoursMix": {
                 "type": "object", "additionalProperties": false, "required": ["business", "afterHours", "advisory"],
@@ -191,6 +214,15 @@
             }
           }
         }
+      }
+    },
+    "scenarioAdjust": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "newUnits": { "type": "number", "minimum": 0, "description": "Multiplier on every new-unit series: new clients, subscribers, accounts, partners, engagements, incidents." },
+        "renewal": { "type": "number", "minimum": 0, "description": "Multiplier on renewal rates (capped at 1)." },
+        "churn": { "type": "number", "minimum": 0, "description": "Multiplier on monthly churn rates (capped at 1)." },
+        "prices": { "enum": ["low", "mid", "high"], "description": "Which end of each price range to use." }
       }
     },
     "lineRef": { "type": "string", "pattern": "^(retainer|individual|enterprise|platform|partner|service):[A-Za-z0-9_-]+$" },
