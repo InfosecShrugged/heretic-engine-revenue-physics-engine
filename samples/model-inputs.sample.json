@@ -1,0 +1,51 @@
+{
+  "$schema": "../schema/model-inputs.schema.json",
+  "label": "MADE-UP SAMPLE - Example Cloud IR Ltd. (invented company and numbers)",
+  "reportingCurrency": "EUR",
+  "inputCurrency": "EUR",
+  "exchangeRate": { "usdPerEur": 1.1 },
+  "planStartMonth": "2027-01",
+  "months": 36,
+  "retainers": [
+    { "id": "essential", "annualPrice": 12000, "termYears": 1, "billing": "upfront", "startingClients": 10, "newClientsPerMonth": 1, "renewalRate": 0.85, "includedHoursPerYear": 40, "hoursUtilisation": 0.5, "channel": { "directShare": 0.7, "partnerFeePct": 20 } },
+    { "id": "extended", "annualPrice": { "low": 24000, "high": 28000 }, "termYears": 1, "billing": "upfront", "startingClients": 5, "newClientsPerMonth": 0.5, "renewalRate": 0.88, "includedHoursPerYear": 100, "hoursUtilisation": 0.6, "channel": { "directShare": 0.8, "partnerFeePct": 20 } },
+    { "id": "strategic", "annualPrice": 52000, "termYears": 2, "billing": "monthly", "startingClients": 2, "newClientsPerMonth": [0, 0, 0, 0.25], "renewalRate": 0.9, "includedHoursPerYear": 200, "hoursUtilisation": 0.7, "channel": { "directShare": 1 } }
+  ],
+  "individualPlans": [
+    { "id": "learner-monthly", "billing": "monthly", "price": 35, "startingSubscribers": 200, "newSubscribersPerMonth": 25, "monthlyChurn": 0.06, "channel": { "directShare": 1 } },
+    { "id": "learner-yearly", "billing": "yearly", "price": 340, "firstYearPrice": { "low": 260, "high": 300 }, "startingSubscribers": 150, "newSubscribersPerMonth": 15, "renewalRate": 0.6, "channel": { "directShare": 1 } }
+  ],
+  "enterprisePlans": [
+    { "id": "team-training", "pricePerSeatMonthly": 31, "volumeDiscounts": [{ "minSeats": 10, "discountPct": 10 }, { "minSeats": 25, "discountPct": 20 }], "startingAccounts": 12, "startingSeatsPerAccount": 12, "seatsPerNewAccount": 8, "newAccountsPerMonth": 2, "monthlyChurn": 0.015, "monthlySeatExpansion": 0.01, "channel": { "directShare": 0.6, "partnerFeePct": 25 } }
+  ],
+  "platforms": [
+    { "id": "agentic", "currency": "USD", "pricePerTenantMonthly": { "low": 350, "high": 450 }, "startingAccounts": 3, "startingTenantsPerAccount": 4, "tenantsPerNewAccount": 3, "newAccountsPerMonth": [0, 0, 0, 0, 0, 0, 1], "monthlyTenantGrowth": 0.02, "monthlyChurn": 0.01, "channel": { "directShare": 0.5, "partnerFeePct": 30 } }
+  ],
+  "partnerPrograms": [
+    { "id": "msp-program", "annualProgramFee": 6000, "annualFeePerNamedClient": 1200, "namedClientsPerPartner": 3, "startingPartners": 4, "newPartnersPerMonth": 0.25, "renewalRate": 0.8, "billing": "upfront", "recurring": true }
+  ],
+  "services": {
+    "rates": { "business": 210, "afterHours": 315, "advisory": { "low": 220, "high": 260 } },
+    "capacity": { "billablePeople": 7, "hiresByMonth": { "2027-07": 1, "2028-01": 2 }, "hoursPerPersonMonthly": 140, "targetUtilisation": 0.7, "loadedCostPerPersonMonthly": 11000 },
+    "lines": [
+      { "id": "incident-response", "engagementsPerMonth": 3, "hoursPerEngagement": 160, "hoursMix": { "business": 0.6, "afterHours": 0.4, "advisory": 0 }, "paymentLagMonths": 1, "channel": { "directShare": 0.6, "partnerFeePct": 15 } },
+      { "id": "assessment", "engagementsPerMonth": 2, "hoursPerEngagement": 80, "hoursMix": { "business": 1, "afterHours": 0, "advisory": 0 }, "pricePerEngagement": { "low": 11000, "high": 14000 }, "paymentLagMonths": 1, "channel": { "directShare": 0.9, "partnerFeePct": 15 } },
+      { "id": "advisory", "engagementsPerMonth": 2, "hoursPerEngagement": 40, "hoursMix": { "business": 0, "afterHours": 0, "advisory": 1 }, "channel": { "directShare": 1 } }
+    ]
+  },
+  "crossSell": [
+    { "from": "service:incident-response", "to": "retainer:essential", "rate": 0.15, "lagMonths": 2 },
+    { "from": "service:assessment", "to": "retainer:extended", "rate": 0.1, "lagMonths": 2 },
+    { "from": "retainer:extended", "to": "platform:agentic", "rate": 0.2, "lagMonths": 3 },
+    { "from": "enterprise:team-training", "to": "retainer:essential", "rate": 0.02, "lagMonths": 3 }
+  ],
+  "startingMultiLineAccounts": 4,
+  "gates": [
+    { "id": "arr-y1", "month": "2027-12", "metric": "arr", "op": ">=", "target": 1000000, "ifMissed": "Move partner budget to the essential retainer; review incident-to-retainer conversion." },
+    { "id": "retainers-y1", "month": "2027-12", "line": "retainer:essential", "metric": "units", "op": ">=", "target": 20, "ifMissed": "Offer every closed incident a retainer within 30 days." },
+    { "id": "platform-y2", "month": "2028-12", "line": "platform:agentic", "metric": "arr", "op": ">=", "target": 140000, "ifMissed": "Bundle two platform tenants into the extended retainer." },
+    { "id": "recurring-share-y2", "month": "2028-12", "metric": "recurringShareTTM", "op": ">=", "target": 0.6, "ifMissed": "Price incident work to lead with a retainer; cap ad-hoc assessments." },
+    { "id": "grr-y2", "month": "2028-12", "metric": "grr", "op": ">=", "target": 0.85, "ifMissed": "Run a renewal review 90 days before each term end." },
+    { "id": "capacity-y2", "month": "2028-06", "metric": "unservedHours", "op": "<=", "target": 0, "ifMissed": "Bring the next hire forward or add a delivery partner." }
+  ]
+}

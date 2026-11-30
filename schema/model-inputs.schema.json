@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/InfosecShrugged/heretic-engine-revenue-physics-engine/schema/model-inputs.schema.json",
+  "title": "Revenue motion model inputs",
+  "description": "Inputs for computeRevenueMotion (src/engine/motion.ts): services plus recurring revenue. Any price may be a single figure or a range {low, high}; the model uses the midpoint. Real company inputs must be kept outside this repository.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reportingCurrency", "inputCurrency", "exchangeRate", "planStartMonth", "months", "retainers", "individualPlans", "enterprisePlans", "platforms", "partnerPrograms", "services", "crossSell", "gates"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "label": { "type": "string" },
+    "reportingCurrency": { "$ref": "#/$defs/currency" },
+    "inputCurrency": { "$ref": "#/$defs/currency", "description": "Currency of every price that does not name its own." },
+    "exchangeRate": {
+      "type": "object", "additionalProperties": false, "required": ["usdPerEur"],
+      "properties": { "usdPerEur": { "type": "number", "exclusiveMinimum": 0, "description": "US dollars per euro, fixed for the whole plan." } }
+    },
+    "planStartMonth": { "$ref": "#/$defs/month" },
+    "months": { "type": "integer", "minimum": 1, "description": "Plan horizon in months." },
+    "retainers": { "type": "array", "items": { "$ref": "#/$defs/retainer" } },
+    "individualPlans": { "type": "array", "items": { "$ref": "#/$defs/individualPlan" } },
+    "enterprisePlans": { "type": "array", "items": { "$ref": "#/$defs/enterprisePlan" } },
+    "platforms": { "type": "array", "items": { "$ref": "#/$defs/platform" } },
+    "partnerPrograms": { "type": "array", "items": { "$ref": "#/$defs/partnerProgram" } },
+    "services": { "$ref": "#/$defs/services" },
+    "crossSell": { "type": "array", "items": { "$ref": "#/$defs/crossSell" } },
+    "startingMultiLineAccounts": { "type": "number", "minimum": 0, "description": "Client accounts already holding two or more lines at plan start." },
+    "gates": { "type": "array", "items": { "$ref": "#/$defs/gate" } },
+    "knownLargestAccountsARR": { "type": "array", "items": { "$ref": "#/$defs/price" }, "description": "ARR of the largest known client accounts, in inputCurrency. Replaces the model's concentration estimate." }
+  },
+  "$defs": {
+    "currency": { "enum": ["USD", "EUR"] },
+    "month": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+    "share": { "type": "number", "minimum": 0, "maximum": 1 },
+    "count": { "type": "number", "minimum": 0 },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+    "price": {
+      "description": "A single figure, or a range whose midpoint is used.",
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        { "type": "object", "additionalProperties": false, "required": ["low", "high"], "properties": { "low": { "type": "number", "minimum": 0 }, "high": { "type": "number", "minimum": 0 } } }
+      ]
+    },
+    "series": {
+      "description": "A number for every month, or one value per month (a short array repeats its last value).",
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        { "type": "array", "items": { "type": "number", "minimum": 0 }, "minItems": 1 }
+      ]
+    },
+    "billing": { "enum": ["upfront", "monthly"] },
+    "channel": {
+      "type": "object", "additionalProperties": false, "required": ["directShare"],
+      "properties": {
+        "directShare": { "$ref": "#/$defs/share" },
+        "partnerFeePct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Share of partner-sourced revenue paid to the partner." }
+      }
+    },
+    "retainer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "annualPrice", "termYears", "billing", "startingClients", "newClientsPerMonth", "renewalRate", "includedHoursPerYear", "hoursUtilisation", "channel"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "currency": { "$ref": "#/$defs/currency" },
+        "annualPrice": { "$ref": "#/$defs/price" },
+        "termYears": { "type": "number", "exclusiveMinimum": 0, "description": "Contract term in years; must come to whole months." },
+        "billing": { "$ref": "#/$defs/billing" },
+        "startingClients": { "$ref": "#/$defs/count" },
+        "newClientsPerMonth": { "$ref": "#/$defs/series" },
+        "renewalRate": { "$ref": "#/$defs/share" },
+        "includedHoursPerYear": { "$ref": "#/$defs/count" },
+        "hoursUtilisation": { "$ref": "#/$defs/share" },
+        "channel": { "$ref": "#/$defs/channel" }
+      }
+    },
+    "individualPlan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "billing", "price", "startingSubscribers", "newSubscribersPerMonth", "channel"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "currency": { "$ref": "#/$defs/currency" },
+        "billing": { "enum": ["monthly", "yearly"], "description": "monthly: price per month with monthlyChurn. yearly: price per year, paid upfront, with renewalRate at each anniversary." },
+        "price": { "$ref": "#/$defs/price" },
+        "firstYearPrice": { "$ref": "#/$defs/price", "description": "Price in a subscriber's first year, same unit as price." },
+        "startingSubscribers": { "$ref": "#/$defs/count" },
+        "newSubscribersPerMonth": { "$ref": "#/$defs/series" },
+        "monthlyChurn": { "$ref": "#/$defs/share" },
+        "renewalRate": { "$ref": "#/$defs/share" },
+        "channel": { "$ref": "#/$defs/channel" }
+      },
+      "allOf": [
+        { "if": { "properties": { "billing": { "const": "monthly" } } }, "then": { "required": ["monthlyChurn"] } },
+        { "if": { "properties": { "billing": { "const": "yearly" } } }, "then": { "required": ["renewalRate"] } }
+      ]
+    },
+    "enterprisePlan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "pricePerSeatMonthly", "startingAccounts", "startingSeatsPerAccount", "seatsPerNewAccount", "newAccountsPerMonth", "monthlyChurn", "monthlySeatExpansion", "channel"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "currency": { "$ref": "#/$defs/currency" },
+        "pricePerSeatMonthly": { "$ref": "#/$defs/price" },
+        "volumeDiscounts": {
+          "type": "array", "description": "Whole-account tiers: an account with at least minSeats seats gets discountPct off every seat.",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["minSeats", "discountPct"],
+            "properties": { "minSeats": { "$ref": "#/$defs/count" }, "discountPct": { "type": "number", "minimum": 0, "maximum": 100 } }
+          }
+        },
+        "startingAccounts": { "$ref": "#/$defs/count" },
+        "startingSeatsPerAccount": { "$ref": "#/$defs/count" },
+        "seatsPerNewAccount": { "$ref": "#/$defs/count" },
+        "newAccountsPerMonth": { "$ref": "#/$defs/series" },
+        "monthlyChurn": { "$ref": "#/$defs/share" },
+        "monthlySeatExpansion": { "type": "number", "minimum": 0 },
+        "channel": { "$ref": "#/$defs/channel" }
+      }
+    },
+    "platform": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "pricePerTenantMonthly", "startingAccounts", "startingTenantsPerAccount", "tenantsPerNewAccount", "newAccountsPerMonth", "monthlyTenantGrowth", "monthlyChurn", "channel"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "currency": { "$ref": "#/$defs/currency" },
+        "pricePerTenantMonthly": { "$ref": "#/$defs/price" },
+        "startingAccounts": { "$ref": "#/$defs/count" },
+        "startingTenantsPerAccount": { "$ref": "#/$defs/count" },
+        "tenantsPerNewAccount": { "$ref": "#/$defs/count" },
+        "newAccountsPerMonth": { "$ref": "#/$defs/series" },
+        "monthlyTenantGrowth": { "type": "number", "minimum": 0 },
+        "monthlyChurn": { "$ref": "#/$defs/share" },
+        "channel": { "$ref": "#/$defs/channel" }
+      }
+    },
+    "partnerProgram": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "annualProgramFee", "annualFeePerNamedClient", "namedClientsPerPartner", "startingPartners", "newPartnersPerMonth", "renewalRate", "billing", "recurring"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "currency": { "$ref": "#/$defs/currency" },
+        "annualProgramFee": { "$ref": "#/$defs/price" },
+        "annualFeePerNamedClient": { "$ref": "#/$defs/price" },
+        "namedClientsPerPartner": { "$ref": "#/$defs/count" },
+        "startingPartners": { "$ref": "#/$defs/count" },
+        "newPartnersPerMonth": { "$ref": "#/$defs/series" },
+        "renewalRate": { "$ref": "#/$defs/share" },
+        "billing": { "$ref": "#/$defs/billing" },
+        "recurring": { "type": "boolean", "description": "true: fees count as ARR. false: cash only." }
+      }
+    },
+    "services": {
+      "type": "object", "additionalProperties": false, "required": ["rates", "capacity", "lines"],
+      "properties": {
+        "rates": {
+          "type": "object", "additionalProperties": false, "required": ["business", "afterHours", "advisory"],
+          "properties": {
+            "currency": { "$ref": "#/$defs/currency" },
+            "business": { "$ref": "#/$defs/price" },
+            "afterHours": { "$ref": "#/$defs/price" },
+            "advisory": { "$ref": "#/$defs/price" }
+          }
+        },
+        "capacity": {
+          "type": "object", "additionalProperties": false, "required": ["billablePeople", "hoursPerPersonMonthly", "targetUtilisation"],
+          "properties": {
+            "billablePeople": { "$ref": "#/$defs/count" },
+            "hiresByMonth": { "type": "object", "propertyNames": { "$ref": "#/$defs/month" }, "additionalProperties": { "type": "number" } },
+            "hoursPerPersonMonthly": { "$ref": "#/$defs/count" },
+            "targetUtilisation": { "$ref": "#/$defs/share" },
+            "loadedCostPerPersonMonthly": { "$ref": "#/$defs/price" },
+            "currency": { "$ref": "#/$defs/currency" }
+          }
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "engagementsPerMonth", "hoursPerEngagement", "hoursMix", "channel"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "engagementsPerMonth": { "$ref": "#/$defs/series" },
+              "hoursPerEngagement": { "type": "number", "exclusiveMinimum": 0 },
+              "hoursMix": {
+                "type": "object", "additionalProperties": false, "required": ["business", "afterHours", "advisory"],
+                "description": "Share of hours billed at each rate; must sum to 1.",
+                "properties": { "business": { "$ref": "#/$defs/share" }, "afterHours": { "$ref": "#/$defs/share" }, "advisory": { "$ref": "#/$defs/share" } }
+              },
+              "pricePerEngagement": { "$ref": "#/$defs/price", "description": "Optional fixed price per engagement. When set, revenue = engagements served x this price (the hourly rates are not used for this line); its hours still take up capacity." },
+              "currency": { "$ref": "#/$defs/currency", "description": "Currency of pricePerEngagement. Defaults to inputCurrency." },
+              "paymentLagMonths": { "type": "integer", "minimum": 0 },
+              "channel": { "$ref": "#/$defs/channel" }
+            }
+          }
+        }
+      }
+    },
+    "lineRef": { "type": "string", "pattern": "^(retainer|individual|enterprise|platform|partner|service):[A-Za-z0-9_-]+$" },
+    "crossSell": {
+      "type": "object", "additionalProperties": false, "required": ["from", "to", "rate", "lagMonths"],
+      "properties": {
+        "from": { "$ref": "#/$defs/lineRef" },
+        "to": { "$ref": "#/$defs/lineRef" },
+        "rate": { "$ref": "#/$defs/share" },
+        "lagMonths": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "gate": {
+      "type": "object", "additionalProperties": false, "required": ["id", "month", "metric", "op", "target", "ifMissed"],
+      "properties": {
+        "id": { "type": "string" },
+        "month": { "$ref": "#/$defs/month" },
+        "line": { "$ref": "#/$defs/lineRef", "description": "Optional. With a line, metric is one of revenue, mrr, arr, cash, units, subUnits, revenueTTM, cashTTM." },
+        "metric": { "type": "string" },
+        "op": { "enum": [">=", "<="] },
+        "target": { "type": "number" },
+        "ifMissed": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
