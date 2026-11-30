@@ -28,8 +28,8 @@
     "rates": { "business": 210, "afterHours": 315, "advisory": { "low": 220, "high": 260 } },
     "capacity": { "billablePeople": 7, "hiresByMonth": { "2027-07": 1, "2028-01": 2 }, "hoursPerPersonMonthly": 140, "targetUtilisation": 0.7, "loadedCostPerPersonMonthly": 11000 },
     "lines": [
-      { "id": "incident-response", "engagementsPerMonth": 3, "hoursPerEngagement": 160, "hoursMix": { "business": 0.6, "afterHours": 0.4, "advisory": 0 }, "paymentLagMonths": 1, "channel": { "directShare": 0.6, "partnerFeePct": 15 } },
-      { "id": "assessment", "engagementsPerMonth": 2, "hoursPerEngagement": 80, "hoursMix": { "business": 1, "afterHours": 0, "advisory": 0 }, "pricePerEngagement": { "low": 11000, "high": 14000 }, "paymentLagMonths": 1, "channel": { "directShare": 0.9, "partnerFeePct": 15 } },
+      { "id": "incident-response", "incidentsPerMonth": 5, "acceptanceRate": 0.6, "sourceSplit": { "panel": 0.25, "partner": 0.15, "existingClient": 0.3, "direct": 0.3 }, "variance": { "cv": 0.5 }, "hoursPerEngagement": 160, "hoursMix": { "business": 0.6, "afterHours": 0.4, "advisory": 0 }, "paymentLagMonths": 1, "channel": { "directShare": 0.6, "partnerFeePct": 15 } },
+      { "id": "assessment", "engagementsPerMonth": 2, "variance": { "lowEngagementsPerMonth": 1, "highEngagementsPerMonth": 3 }, "hoursPerEngagement": 80, "hoursMix": { "business": 1, "afterHours": 0, "advisory": 0 }, "pricePerEngagement": { "low": 11000, "high": 14000 }, "paymentLagMonths": 1, "channel": { "directShare": 0.9, "partnerFeePct": 15 } },
       { "id": "advisory", "engagementsPerMonth": 2, "hoursPerEngagement": 40, "hoursMix": { "business": 0, "afterHours": 0, "advisory": 1 }, "channel": { "directShare": 1 } }
     ]
   },
@@ -39,6 +39,10 @@
     { "from": "retainer:extended", "to": "platform:agentic", "rate": 0.2, "lagMonths": 3 },
     { "from": "enterprise:team-training", "to": "retainer:essential", "rate": 0.02, "lagMonths": 3 }
   ],
+  "scenarios": {
+    "low": { "newUnits": 0.8, "renewal": 0.95, "churn": 1.25, "prices": "low" },
+    "high": { "newUnits": 1.15, "renewal": 1.03, "churn": 0.85, "prices": "high" }
+  },
   "startingMultiLineAccounts": 4,
   "gates": [
     { "id": "arr-y1", "month": "2027-12", "metric": "arr", "op": ">=", "target": 1000000, "ifMissed": "Move partner budget to the essential retainer; review incident-to-retainer conversion." },

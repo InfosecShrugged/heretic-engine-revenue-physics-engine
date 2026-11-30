@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020';
-import { computeRevenueMotion, checkGates, validateMotionInputs, monthLabel, midpoint } from '../motion';
+import { computeRevenueMotion, checkGates, validateMotionInputs, monthLabel, midpoint, runScenarios, applyScenario, DEFAULT_SCENARIOS } from '../motion';
 import type { MotionInputs, RetainerTier, IndividualPlan, EnterprisePlan } from '../motion';
 
 const root = resolve(__dirname, '../../..');
@@ -418,5 +418,172 @@ describe('made-up sample and headless runner', () => {
     const f = join(dir, 'bad.json');
     writeFileSync(f, JSON.stringify({ ...sample(), months: 'twelve' }));
     expect(() => run(f)).toThrow(/do not match schema/);
+  });
+});
+
+// ── ranges, scenarios, Emergency IR drivers, capacity squeeze ────────────────
+
+const Z = 1.2815515655446004;
+const roomy = { billablePeople: 100, hoursPerPersonMonthly: 1000, targetUtilisation: 1 };
+const rates1 = { business: 100, afterHours: 100, advisory: 100 };
+const bizMix = { business: 1, afterHours: 0, advisory: 0 };
+
+describe('Emergency IR drivers', () => {
+  const ir = (over: Record<string, unknown> = {}) => base({
+    months: 1,
+    services: {
+      rates: rates1, capacity: roomy,
+      lines: [{ id: 'eir', incidentsPerMonth: 10, acceptanceRate: 0.4, hoursPerEngagement: 10, hoursMix: bizMix,
+        sourceSplit: { panel: 0.5, partner: 0.1, existingClient: 0.3, direct: 0.1 }, channel: { directShare: 0.4, partnerFeePct: 10 }, ...over }],
+    },
+  });
+  it('engagements = incidents × acceptance rate', () => {
+    const l = computeRevenueMotion(ir()).monthly[0].lines['service:eir'];
+    close(l.incidents!, 10);
+    close(l.demandEngagements!, 4);
+    close(l.units, 4);
+    close(l.revenue, 4 * 10 * 100);
+  });
+  it('reports revenue by source, per line and for the month, consistent with the channel split', () => {
+    const m = computeRevenueMotion(ir()).monthly[0];
+    const s = m.lines['service:eir'].bySource!;
+    close(s.panel, 2000); close(s.partner, 400); close(s.existingClient, 1200); close(s.direct, 400);
+    close(m.bySource.panel, 2000);
+    close(m.lines['service:eir'].direct, s.direct + s.existingClient);
+    close(m.lines['service:eir'].partner, s.panel + s.partner);
+  });
+  it('lines without a source split report zero by source', () => {
+    const m = computeRevenueMotion(base({ months: 1, services: { rates: rates1, capacity: roomy, lines: [{ id: 's', engagementsPerMonth: 1, hoursPerEngagement: 1, hoursMix: bizMix, channel: direct }] } })).monthly[0];
+    expect(m.bySource).toEqual({ panel: 0, partner: 0, existingClient: 0, direct: 0 });
+    expect(m.lines['service:s'].bySource).toBeUndefined();
+  });
+  it('validates the drivers', () => {
+    const errs = (over: Record<string, unknown>) => validateMotionInputs(ir(over)).join('\n');
+    expect(errs({ channel: { directShare: 0.9 } })).toMatch(/directShare must equal/);
+    expect(errs({ acceptanceRate: undefined })).toMatch(/acceptanceRate/);
+    expect(errs({ engagementsPerMonth: 1 })).toMatch(/not both/);
+    expect(errs({ sourceSplit: { panel: 0.5, partner: 0.5, existingClient: 0.5, direct: 0 } })).toMatch(/sum to 1/);
+    expect(validateSchema({ ...sample(), services: { ...sample().services, lines: [{ ...sample().services.lines[0], engagementsPerMonth: 3 }] } })).toBe(false);
+  });
+});
+
+describe('capacity squeeze', () => {
+  const run = (people: number) => computeRevenueMotion(base({
+    months: 1,
+    services: {
+      rates: rates1, capacity: { billablePeople: people, hoursPerPersonMonthly: 100, targetUtilisation: 1 },
+      lines: [
+        { id: 'a', engagementsPerMonth: 1, hoursPerEngagement: 150, hoursMix: bizMix, channel: direct },
+        { id: 'b', engagementsPerMonth: 2, hoursPerEngagement: 50, hoursMix: bizMix, pricePerEngagement: 9000, channel: direct },
+      ],
+    },
+  })).monthly[0];
+  it('names each service line that lost hours, with the revenue lost', () => {
+    const m = run(2); // 200 h: a takes 150, b gets 50 of 100
+    expect(m.squeeze).toEqual([{ line: 'service:b', lostHours: 50, lostRevenue: 9000 }]);
+    close(m.lines['service:b'].lostHours!, 50);
+    const tight = run(1); // 100 h: a loses 50, b loses all 100
+    expect(tight.squeeze.map((s) => s.line)).toEqual(['service:a', 'service:b']);
+    close(tight.squeeze[0].lostRevenue, 50 * 100);
+    close(tight.squeeze[1].lostRevenue, 2 * 9000);
+  });
+  it('is empty when demand fits', () => {
+    expect(run(10).squeeze).toEqual([]);
+  });
+});
+
+describe('service-line variance (low / expected / high)', () => {
+  const svcInputs = (variance: unknown, capacity = roomy) => base({
+    months: 12,
+    enterprisePlans: [enterprise()], // a line without variance: same in low, expected and high
+    services: { rates: rates1, capacity, lines: [{ id: 'v', engagementsPerMonth: 10, hoursPerEngagement: 10, hoursMix: bizMix, channel: direct, ...(variance ? { variance } : {}) } as any] },
+  });
+  it('is off by default: no bands in the result', () => {
+    expect(computeRevenueMotion(svcInputs(undefined)).bands).toBeUndefined();
+    expect('bands' in computeRevenueMotion(sample() as MotionInputs)).toBe(true);
+  });
+  it('a coefficient of variation gives P10/P90 per year and quarter, months independent', () => {
+    const b = computeRevenueMotion(svcInputs({ cv: 0.2 })).bands!;
+    const year = b.years[0];
+    const sd = Math.sqrt(12) * 0.2 * 10 * 1000;
+    close(year.lines['service:v'].expected, 120000);
+    close(year.lines['service:v'].low, 120000 - Z * sd);
+    close(year.lines['service:v'].high, 120000 + Z * sd);
+    close(year.expected, 120000 + 12 * 1000); // plus the enterprise line
+    close(year.low, 12000 + 120000 - Z * sd);
+    expect(b.quarters.map((q) => q.period)).toEqual(['2030-Q1', '2030-Q2', '2030-Q3', '2030-Q4']);
+    close(b.quarters[0].lines['service:v'].high - b.quarters[0].lines['service:v'].expected, Z * Math.sqrt(3) * 2000);
+    expect(b.percentiles).toEqual([10, 90]);
+  });
+  it('low and high engagement counts are read as P10 and P90 per month', () => {
+    const b = computeRevenueMotion(svcInputs({ lowEngagementsPerMonth: 8, highEngagementsPerMonth: 12 })).bands!;
+    const q = b.quarters[0].lines['service:v'];
+    close(q.high - q.expected, Math.sqrt(3) * 2000);
+    close(q.expected - q.low, Math.sqrt(3) * 2000);
+  });
+  it('high is capped by the capacity left for the line', () => {
+    const b = computeRevenueMotion(svcInputs({ cv: 0.5 }, { billablePeople: 1, hoursPerPersonMonthly: 100, targetUtilisation: 1 })).bands!;
+    const y = b.years[0].lines['service:v'];
+    close(y.high, y.expected); // demand already uses all 100 h every month
+    expect(y.low).toBeLessThan(y.expected);
+  });
+});
+
+describe('scenario run (low / base / high)', () => {
+  it('applies new-unit, renewal, churn and price-end adjustments without touching the inputs', () => {
+    const inp = sample() as MotionInputs;
+    const before = JSON.stringify(inp);
+    const low = applyScenario(inp, { newUnits: 0.5, renewal: 0.9, churn: 2, prices: 'low' });
+    expect(JSON.stringify(inp)).toBe(before);
+    expect(low.retainers[0].newClientsPerMonth).toBe(0.5);
+    close(low.retainers[0].renewalRate, 0.85 * 0.9);
+    expect(low.retainers[1].annualPrice).toBe(24000); // range → low end
+    expect(low.services.lines[0].incidentsPerMonth).toBe(2.5);
+    close(low.individualPlans[0].monthlyChurn!, 0.12);
+    const high = applyScenario(inp, { renewal: 2, prices: 'high' });
+    expect(high.retainers[0].renewalRate).toBe(1); // capped
+    expect(high.platforms[0].pricePerTenantMonthly).toBe(450);
+  });
+  it('runs low, base and high side by side; base equals a plain run', () => {
+    const inp = sample() as MotionInputs;
+    const s = runScenarios(inp);
+    expect(s.base.exit.arr).toBeCloseTo(computeRevenueMotion(inp).exit.arr, 6);
+    expect(s.low.exit.arr).toBeLessThan(s.base.exit.arr);
+    expect(s.high.exit.arr).toBeGreaterThan(s.base.exit.arr);
+    expect(s.low.years.length).toBe(s.high.years.length);
+    expect(s.adjust.high.newUnits).toBe(1.15); // from the sample
+  });
+  it('falls back to the engine defaults when the inputs set none', () => {
+    const inp = { ...(sample() as MotionInputs) };
+    delete inp.scenarios;
+    expect(runScenarios(inp).adjust).toEqual(DEFAULT_SCENARIOS);
+  });
+});
+
+describe('runner output for the new items', () => {
+  const run = (...args: string[]) => execFileSync(process.execPath, ['--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', 'scripts/run-model.mjs', ...args], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  it('prints the range, the squeeze, the sources and the scenarios side by side', () => {
+    const text = run('samples/model-inputs.sample.json');
+    expect(text).toMatch(/Revenue range \(P10 \/ expected \/ P90\)/);
+    expect(text).toMatch(/Capacity squeeze/);
+    expect(text).toMatch(/Service revenue by incident source/);
+    expect(text).toMatch(/Scenarios \(low \/ base \/ high\)/);
+  });
+  it('--json keeps the base result at the top level and adds the scenarios', () => {
+    const out = JSON.parse(run('samples/model-inputs.sample.json', '--json'));
+    expect(out.exit).toBeDefined();
+    expect(out.monthly.length).toBe(36);
+    expect(Object.keys(out.scenarios)).toEqual(['adjust', 'low', 'base', 'high']);
+    expect(out.scenarios.low.years.length).toBe(3);
+    expect(out.bands.years.length).toBe(3);
+  });
+  it('--scenarios runs the defaults for a file without a scenarios block (outside the repo)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'model-'));
+    const f = join(dir, 'inputs.json');
+    const inp = sample() as MotionInputs;
+    delete inp.scenarios;
+    writeFileSync(f, JSON.stringify(inp));
+    expect(run(f)).not.toMatch(/Scenarios \(low/);
+    expect(run(f, '--scenarios')).toMatch(/new units ×0\.8, renewal ×0\.95, churn ×1\.25, prices low/);
   });
 });
