@@ -184,6 +184,8 @@
                 "description": "Share of hours billed at each rate; must sum to 1.",
                 "properties": { "business": { "$ref": "#/$defs/share" }, "afterHours": { "$ref": "#/$defs/share" }, "advisory": { "$ref": "#/$defs/share" } }
               },
+              "pricePerEngagement": { "$ref": "#/$defs/price", "description": "Optional fixed price per engagement. When set, revenue = engagements served x this price (the hourly rates are not used for this line); its hours still take up capacity." },
+              "currency": { "$ref": "#/$defs/currency", "description": "Currency of pricePerEngagement. Defaults to inputCurrency." },
               "paymentLagMonths": { "type": "integer", "minimum": 0 },
               "channel": { "$ref": "#/$defs/channel" }
             }

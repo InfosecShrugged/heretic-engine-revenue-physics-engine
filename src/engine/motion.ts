@@ -143,6 +143,13 @@ export interface ServiceLine {
   engagementsPerMonth: Series;
   hoursPerEngagement: number;
   hoursMix: HoursMix;
+  /**
+   * Optional fixed price per engagement. When set, revenue = engagements served × this
+   * price (the hourly rates are not used for this line); its hours still take up capacity.
+   */
+  pricePerEngagement?: Price;
+  /** Currency of pricePerEngagement. Defaults to inputCurrency. */
+  currency?: Currency;
   /** Months between delivery and cash. Default 0. Cash that lands after the horizon is not counted. */
   paymentLagMonths?: number;
   channel: ChannelSplit;
@@ -513,6 +520,8 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
       for (const k of ['business', 'afterHours', 'advisory'] as const) share(mx[k], `${w}.hoursMix.${k}`);
       if (Math.abs(mx.business + mx.afterHours + mx.advisory - 1) > 1e-6) errs.push(`${w}.hoursMix must sum to 1`);
     }
+    if (s.pricePerEngagement !== undefined) price(s.pricePerEngagement, `${w}.pricePerEngagement`);
+    cur(s.currency, `${w}.currency`);
     if (s.paymentLagMonths !== undefined && !(Number.isInteger(s.paymentLagMonths) && s.paymentLagMonths >= 0)) errs.push(`${w}.paymentLagMonths must be a whole number >= 0`);
     ch(s.channel, w);
   }
@@ -761,8 +770,12 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
       remaining -= served;
       serviceDemand += demandHours;
       serviceServed += served;
-      newUnits.set(ref, served / s.hoursPerEngagement);
-      const revenue = served * blended(s.hoursMix);
+      const servedEngagements = served / s.hoursPerEngagement;
+      newUnits.set(ref, servedEngagements);
+      // Fixed-price lines bill per engagement served; others bill hours at the blended rate.
+      const revenue = s.pricePerEngagement !== undefined
+        ? servedEngagements * P(s.pricePerEngagement, s.currency)
+        : served * blended(s.hoursMix);
       const lag = s.paymentLagMonths || 0;
       if (m + lag < N) { cashSchedule[m + lag] += revenue; serviceCash.get(ref)![m + lag] += revenue; }
       rows[ref] = mkRow(ref, false, revenue, 0, s.channel, served / s.hoursPerEngagement, { demandHours, servedHours: served });

@@ -232,6 +232,29 @@ describe('services capped by billable capacity', () => {
     close(m.unservedHours, 100);
     close(m.utilisation, 1);
   });
+  it('a per-engagement price bills engagements served × price (range midpoint, own currency); its hours still use capacity', () => {
+    const run = (people: number) => computeRevenueMotion(base({
+      months: 1,
+      reportingCurrency: 'USD',
+      services: {
+        rates: { business: 100, afterHours: 150, advisory: 200 },
+        capacity: { billablePeople: people, hoursPerPersonMonthly: 100, targetUtilisation: 1 },
+        lines: [
+          { id: 'fixed', engagementsPerMonth: 4, hoursPerEngagement: 50, hoursMix: { business: 1, afterHours: 0, advisory: 0 }, pricePerEngagement: { low: 8000, high: 12000 }, currency: 'EUR', channel: direct },
+          { id: 'hourly', engagementsPerMonth: 1, hoursPerEngagement: 100, hoursMix: { business: 1, afterHours: 0, advisory: 0 }, channel: direct },
+        ],
+      },
+    })).monthly[0];
+    const full = run(10);
+    close(full.lines['service:fixed'].revenue, 4 * 10000 * 1.2); // EUR midpoint → USD at 1.2
+    close(full.lines['service:fixed'].servedHours!, 200);
+    close(full.lines['service:hourly'].revenue, 100 * 100 * 1.2); // hourly rates are in inputCurrency (EUR)
+    const capped = run(1); // 100 h: the fixed line takes all of it, 2 engagements served
+    close(capped.lines['service:fixed'].units, 2);
+    close(capped.lines['service:fixed'].revenue, 2 * 12000);
+    close(capped.lines['service:hourly'].revenue, 0);
+    expect(validateMotionInputs(base({ services: { rates: { business: 1, afterHours: 1, advisory: 1 }, capacity: noCapacity, lines: [{ id: 'x', engagementsPerMonth: 1, hoursPerEngagement: 1, hoursMix: { business: 1, afterHours: 0, advisory: 0 }, pricePerEngagement: { low: 5, high: 1 }, channel: direct }] } })).join()).toMatch(/pricePerEngagement/);
+  });
   it('hires add capacity from their month', () => {
     const out = computeRevenueMotion(base({ months: 3, services: { rates: { business: 1, afterHours: 1, advisory: 1 }, capacity: { billablePeople: 1, hiresByMonth: { '2030-02': 2 }, hoursPerPersonMonthly: 10, targetUtilisation: 1 }, lines: [] } }));
     expect(out.monthly.map((m) => m.billablePeople)).toEqual([1, 3, 3]);
