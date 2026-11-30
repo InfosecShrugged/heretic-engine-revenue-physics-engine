@@ -1,34 +1,38 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // OpptyCon engine — REVENUE MOTION model (services + recurring)
 //
-// `computeModel` (core.ts) models ONE SaaS ARR line. Many security businesses do
-// not look like that: they sell retainers, subscriptions, a platform priced per
-// tenant AND billable services, through direct and partner channels, with clients
-// moving from one line to another. This module models that motion.
+// `computeModel` (core.ts) models ONE SaaS ARR line. This module models a firm
+// that sells several lines at once: retainers by tier, individual and enterprise
+// subscriptions, a platform priced per tenant, a partner program, and billable
+// services, through direct and partner channels, with clients moving between
+// lines.
 //
 // It is deliberately SEPARATE from computeModel: the golden tests pin core.ts
 // byte-for-byte and nothing here touches it.
 //
-// Pure + deterministic. No I/O, no clock, no imports with runtime effect. The UI,
-// the headless runner (scripts/run-motion.mjs) and the tests all call the same
-// `computeRevenueMotion(inputs)`.
+// Pure + deterministic: no I/O, no clock. The headless runner
+// (scripts/run-model.mjs) and the tests call the same `computeRevenueMotion`.
+// The inputs format is also published as JSON Schema: schema/model-inputs.schema.json.
 //
 // Core rules
-//   • A line is RECURRING (retainer, subscription, platform) or NON-RECURRING
-//     (services). Non-recurring revenue counts as revenue and cash. It NEVER
-//     counts as MRR/ARR.
-//   • Recognised revenue and cash are separate series. Upfront-billed retainers
-//     collect a full term at signature and at each renewal; services may be
-//     collected with a lag.
-//   • Billable capacity caps services revenue. Contracted retainer hours are
-//     served first; non-recurring demand is served in the order the lines are
-//     listed. Unserved demand is reported, never silently booked.
-//   • Counts are kept fractional (expected values), not rounded.
+//   • Every line is RECURRING or NON-RECURRING. Non-recurring revenue counts as
+//     revenue and cash, NEVER as MRR/ARR. ARR and cash are reported separately.
+//   • Any price may be a single figure or a range {low, high}; the model uses the
+//     midpoint. Prices are converted to the reporting currency at a set rate.
+//   • Billable capacity caps services revenue. Retainer hours used are served
+//     first; service lines are then served in the order listed. Unserved demand
+//     is reported and earns nothing.
+//   • Counts are expected values and stay fractional.
 //
-// Monthly series inputs (`Series`) take a single number (every month) or an
-// array per month; an array shorter than the horizon repeats its last value.
+// Recurring lines run on one cohort engine: each month's new clients/accounts
+// form a cohort with its own price path (first-year price, seat or tenant growth)
+// and its own churn (renewal at term end, or monthly churn).
 // ─────────────────────────────────────────────────────────────────────────────
 
+export type Currency = 'USD' | 'EUR';
+/** A single figure, or a range whose midpoint is used. */
+export type Price = number | { low: number; high: number };
+/** A number for every month, or one value per month (a short array repeats its last value). */
 export type Series = number | number[];
 export type Billing = 'upfront' | 'monthly';
 
@@ -40,8 +44,10 @@ export interface ChannelSplit {
 
 export interface RetainerTier {
   id: string;
-  annualPrice: number;
-  termMonths: number;
+  currency?: Currency;
+  annualPrice: Price;
+  /** Contract term in years (e.g. 1, 2, 0.5). Must come to a whole number of months. */
+  termYears: number;
   billing: Billing;
   /** Clients active at plan start. Their renewal dates are spread evenly across one term. */
   startingClients: number;
@@ -54,37 +60,89 @@ export interface RetainerTier {
   channel: ChannelSplit;
 }
 
-export interface SubscriptionSegment {
+export interface IndividualPlan {
   id: string;
-  /** `individual` accounts are people, not organisations: they are not counted as accounts for cross-sell share or concentration. */
-  kind: 'individual' | 'enterprise';
-  pricePerSeatMonthly: number;
+  currency?: Currency;
+  /** monthly: `price` is per month, churn is `monthlyChurn`. yearly: `price` is per year, paid upfront, churn is `renewalRate` at each anniversary. */
+  billing: 'monthly' | 'yearly';
+  price: Price;
+  /** Optional price for a subscriber's first year, in the same unit as `price`. */
+  firstYearPrice?: Price;
+  startingSubscribers: number;
+  newSubscribersPerMonth: Series;
+  monthlyChurn?: number; // monthly plans (0–1)
+  renewalRate?: number; // yearly plans (0–1)
+  channel: ChannelSplit;
+}
+
+/** Whole-account volume discount: an account with at least `minSeats` seats gets `discountPct` off every seat. */
+export interface VolumeDiscount {
+  minSeats: number;
+  discountPct: number; // 0–100
+}
+
+export interface EnterprisePlan {
+  id: string;
+  currency?: Currency;
+  pricePerSeatMonthly: Price;
+  volumeDiscounts?: VolumeDiscount[];
   startingAccounts: number;
-  seatsPerAccount: number;
+  startingSeatsPerAccount: number;
+  seatsPerNewAccount: number;
   newAccountsPerMonth: Series;
   monthlyChurn: number; // share of accounts lost per month (0–1)
-  monthlySeatExpansion: number; // seat growth inside surviving accounts per month (0–1)
+  monthlySeatExpansion: number; // seat growth inside surviving accounts per month (>= 0)
   channel: ChannelSplit;
 }
 
 export interface PlatformLine {
   id: string;
-  pricePerTenantMonthly: number;
+  currency?: Currency;
+  pricePerTenantMonthly: Price;
   startingAccounts: number;
   startingTenantsPerAccount: number;
   tenantsPerNewAccount: number;
   newAccountsPerMonth: Series;
-  /** Tenant growth inside surviving accounts per month (0–1). */
+  /** Tenant growth inside surviving accounts per month (>= 0). */
   monthlyTenantGrowth: number;
   monthlyChurn: number; // share of accounts lost per month (0–1)
   channel: ChannelSplit;
+}
+
+export interface PartnerProgram {
+  id: string;
+  currency?: Currency;
+  annualProgramFee: Price;
+  annualFeePerNamedClient: Price;
+  namedClientsPerPartner: number;
+  startingPartners: number;
+  newPartnersPerMonth: Series;
+  /** Share of partners renewing each year (0–1). */
+  renewalRate: number;
+  billing: Billing;
+  /** Whether program fees count as recurring (ARR). If false they count as cash only. */
+  recurring: boolean;
+}
+
+export interface ServiceRates {
+  currency?: Currency;
+  business: Price;
+  afterHours: Price;
+  advisory: Price;
+}
+
+/** Share of a line's hours billed at each rate. Must sum to 1. */
+export interface HoursMix {
+  business: number;
+  afterHours: number;
+  advisory: number;
 }
 
 export interface ServiceLine {
   id: string;
   engagementsPerMonth: Series;
   hoursPerEngagement: number;
-  ratePerHour: number;
+  hoursMix: HoursMix;
   /** Months between delivery and cash. Default 0. Cash that lands after the horizon is not counted. */
   paymentLagMonths?: number;
   channel: ChannelSplit;
@@ -97,14 +155,21 @@ export interface ServicesCapacity {
   hoursPerPersonMonthly: number;
   /** Share of a person's hours that can be billed (0–1). */
   targetUtilisation: number;
-  loadedCostPerPersonMonthly?: number;
+  loadedCostPerPersonMonthly?: Price;
+  currency?: Currency;
+}
+
+export interface Services {
+  rates: ServiceRates;
+  capacity: ServicesCapacity;
+  lines: ServiceLine[];
 }
 
 /**
- * Conversion from one line to another. `from`/`to` are line refs:
- * 'retainer:<id>' | 'subscription:<id>' | 'platform:<id>' | 'service:<id>'.
- * Source units: new clients (retainer), new accounts (subscription, platform), served engagements (service).
- * The converted units arrive in the target line `lagMonths` later (minimum 1) as new clients / accounts / engagements.
+ * Conversion from one line to another. Line refs:
+ * 'retainer:<id>' | 'individual:<id>' | 'enterprise:<id>' | 'platform:<id>' | 'partner:<id>' | 'service:<id>'.
+ * Source units: new clients/subscribers/accounts/partners, or served engagements (service).
+ * Converted units arrive in the target line `lagMonths` later (minimum 1) as new units there.
  */
 export interface CrossSellRule {
   from: string;
@@ -113,15 +178,22 @@ export interface CrossSellRule {
   lagMonths: number;
 }
 
-export type GateMetric =
-  | 'mrr' | 'arr' | 'revenueTTM' | 'recurringRevenueTTM' | 'nonRecurringRevenueTTM' | 'cashTTM'
-  | 'recurringShareTTM' | 'grr' | 'nrr' | 'arrGrowth' | 'retainerClients' | 'enterpriseAccounts'
-  | 'platformTenants' | 'multiLineShare' | 'utilisation' | 'unservedHours' | 'partnerShareTTM';
+export const GLOBAL_GATE_METRICS = [
+  'mrr', 'arr', 'cash', 'cashTTM', 'revenueTTM', 'recurringRevenueTTM', 'nonRecurringRevenueTTM',
+  'recurringShareTTM', 'grr', 'nrr', 'arrGrowth', 'retainerClients', 'individualSubscribers',
+  'enterpriseAccounts', 'enterpriseSeats', 'platformAccounts', 'platformTenants', 'partners',
+  'multiLineShare', 'largestClientShareOfARR', 'utilisation', 'unservedHours', 'partnerShareTTM',
+] as const;
+export const LINE_GATE_METRICS = ['revenue', 'mrr', 'arr', 'cash', 'units', 'subUnits', 'revenueTTM', 'cashTTM'] as const;
+export type GlobalGateMetric = (typeof GLOBAL_GATE_METRICS)[number];
+export type LineGateMetric = (typeof LINE_GATE_METRICS)[number];
 
+/** A dated target. With `line`, the metric is read from that line (a LineGateMetric); without, from the whole business. */
 export interface Gate {
   id: string;
   month: string; // 'YYYY-MM'
-  metric: GateMetric;
+  line?: string;
+  metric: GlobalGateMetric | LineGateMetric;
   op: '>=' | '<=';
   target: number;
   ifMissed: string;
@@ -129,41 +201,49 @@ export interface Gate {
 
 export interface MotionInputs {
   label?: string;
-  currency: string;
+  reportingCurrency: Currency;
+  /** Currency of every price that does not name its own. */
+  inputCurrency: Currency;
+  exchangeRate: { usdPerEur: number };
   planStartMonth: string; // 'YYYY-MM'
   months: number;
   retainers: RetainerTier[];
-  subscriptions: SubscriptionSegment[];
+  individualPlans: IndividualPlan[];
+  enterprisePlans: EnterprisePlan[];
   platforms: PlatformLine[];
-  services: ServiceLine[];
-  capacity: ServicesCapacity;
+  partnerPrograms: PartnerProgram[];
+  services: Services;
   crossSell: CrossSellRule[];
   /** Accounts already holding two or more lines at plan start. */
   startingMultiLineAccounts?: number;
   gates: Gate[];
-  /** Annual revenue of the largest known accounts, largest first. When given, the exit view uses these instead of the model estimate. */
-  knownTopAccountsAnnual?: number[];
+  /** ARR of the largest known client accounts (in inputCurrency). When given, the exit view uses these instead of the model estimate. */
+  knownLargestAccountsARR?: Price[];
 }
 
-/** Actual values per month, keyed 'YYYY-MM', for checking gates. */
-export type MotionActuals = Record<string, Partial<Record<GateMetric, number>>>;
+/**
+ * Actual values per month, keyed 'YYYY-MM'. Business-wide metrics by name; per-line
+ * metrics as "<line ref>.<metric>", e.g. { "2028-06": { "arr": 1900000, "retainer:core.units": 14 } }.
+ */
+export type MotionActuals = Record<string, Record<string, number>>;
 
-export type LineKind = 'retainer' | 'subscription' | 'platform' | 'service';
+export type LineKind = 'retainer' | 'individual' | 'enterprise' | 'platform' | 'partner' | 'service';
 
 export interface LineMonth {
   ref: string;
   kind: LineKind;
   recurring: boolean;
   revenue: number;
+  /** Recurring lines: monthly recurring revenue. Non-recurring lines: 0. */
+  mrr: number;
   cash: number;
   direct: number;
   partner: number;
   partnerFees: number;
-  /** Clients (retainer), accounts (subscription, platform) or served engagements (service). */
+  /** Clients, subscribers, accounts or partners; served engagements for services. */
   units: number;
-  /** Seats (subscription) or tenants (platform). */
+  /** Seats (enterprise), tenants (platform), named clients (partner). */
   subUnits?: number;
-  /** Services only. */
   demandHours?: number;
   servedHours?: number;
 }
@@ -180,6 +260,7 @@ export interface MotionMonth {
   arr: number;
   newMRR: number;
   expansionMRR: number;
+  contractionMRR: number;
   churnMRR: number;
   direct: number;
   partner: number;
@@ -195,11 +276,16 @@ export interface MotionMonth {
   utilisation: number;
   deliveryCost: number;
   retainerClients: number;
+  individualSubscribers: number;
   enterpriseAccounts: number;
+  enterpriseSeats: number;
   platformAccounts: number;
   platformTenants: number;
+  partners: number;
   multiLineAccounts: number;
   multiLineShare: number;
+  /** Largest single client account's ARR over total ARR (model estimate; see exit view). */
+  largestClientShareOfARR: number;
   ttmMonths: number;
   revenueTTM: number;
   recurringRevenueTTM: number;
@@ -235,8 +321,8 @@ export interface ExitView {
   grr: number | null;
   nrr: number | null;
   arrGrowth: number | null;
-  topClientShare: number;
-  top5Share: number;
+  largestClientShareOfARR: number;
+  top5ShareOfARR: number;
   concentrationSource: 'known' | 'model-estimate';
   concentrationNote: string;
   multiLineShare: number;
@@ -245,7 +331,8 @@ export interface ExitView {
 export interface GateResult {
   id: string;
   month: string;
-  metric: GateMetric;
+  line?: string;
+  metric: string;
   op: '>=' | '<=';
   target: number;
   ifMissed: string;
@@ -258,7 +345,7 @@ export interface GateResult {
 }
 
 export interface MotionResult {
-  currency: string;
+  reportingCurrency: Currency;
   label?: string;
   monthly: MotionMonth[];
   years: MotionYear[];
@@ -270,13 +357,17 @@ export interface MotionResult {
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const EPS = 1e-9;
 
 export function monthLabel(start: string, offset: number): string {
   const [y, m] = start.split('-').map(Number);
   const t = y * 12 + (m - 1) + offset;
-  const yy = Math.floor(t / 12);
-  const mm = (t % 12) + 1;
-  return `${yy}-${String(mm).padStart(2, '0')}`;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
+}
+
+/** Midpoint of a price range, or the figure itself. */
+export function midpoint(p: Price): number {
+  return typeof p === 'number' ? p : (p.low + p.high) / 2;
 }
 
 function at(s: Series, m: number): number {
@@ -290,26 +381,48 @@ const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 export function lineRefs(inputs: MotionInputs): string[] {
   return [
     ...inputs.retainers.map((r) => `retainer:${r.id}`),
-    ...inputs.subscriptions.map((s) => `subscription:${s.id}`),
+    ...inputs.individualPlans.map((p) => `individual:${p.id}`),
+    ...inputs.enterprisePlans.map((p) => `enterprise:${p.id}`),
     ...inputs.platforms.map((p) => `platform:${p.id}`),
-    ...inputs.services.map((s) => `service:${s.id}`),
+    ...inputs.partnerPrograms.map((p) => `partner:${p.id}`),
+    ...inputs.services.lines.map((s) => `service:${s.id}`),
   ];
 }
 
-/** Returns a list of problems; empty means the inputs are usable. */
+/** Returns a list of problems; empty means the inputs are usable. Structural checks also live in the JSON Schema. */
 export function validateMotionInputs(inputs: MotionInputs): string[] {
   const errs: string[] = [];
-  const share = (v: number, where: string) => {
+  const share = (v: unknown, where: string) => {
     if (typeof v !== 'number' || !(v >= 0 && v <= 1)) errs.push(`${where} must be between 0 and 1 (got ${v})`);
   };
-  const nonNeg = (v: number, where: string) => {
+  const nonNeg = (v: unknown, where: string) => {
     if (typeof v !== 'number' || !(v >= 0)) errs.push(`${where} must be a number >= 0 (got ${v})`);
   };
+  const price = (p: unknown, where: string) => {
+    if (typeof p === 'number') { nonNeg(p, where); return; }
+    const r = p as { low?: unknown; high?: unknown } | null;
+    if (!r || typeof r.low !== 'number' || typeof r.high !== 'number' || !(r.low >= 0) || !(r.high >= r.low)) {
+      errs.push(`${where} must be a number >= 0 or a range {low, high} with 0 <= low <= high`);
+    }
+  };
+  const cur = (c: unknown, where: string) => {
+    if (c !== undefined && c !== 'USD' && c !== 'EUR') errs.push(`${where} must be 'USD' or 'EUR'`);
+  };
+  const ch = (c: ChannelSplit | undefined, where: string) => {
+    if (!c) { errs.push(`${where}.channel is required`); return; }
+    share(c.directShare, `${where}.channel.directShare`);
+    if (c.partnerFeePct !== undefined && !(c.partnerFeePct >= 0 && c.partnerFeePct <= 100)) errs.push(`${where}.channel.partnerFeePct must be 0–100`);
+  };
+
   if (!MONTH_RE.test(String(inputs.planStartMonth))) errs.push(`planStartMonth must be 'YYYY-MM' (got ${inputs.planStartMonth})`);
   if (!Number.isInteger(inputs.months) || inputs.months < 1) errs.push(`months must be a whole number >= 1 (got ${inputs.months})`);
-  for (const k of ['retainers', 'subscriptions', 'platforms', 'services', 'crossSell', 'gates'] as const) {
+  cur(inputs.reportingCurrency ?? 'x', 'reportingCurrency');
+  cur(inputs.inputCurrency ?? 'x', 'inputCurrency');
+  if (!inputs.exchangeRate || !(inputs.exchangeRate.usdPerEur > 0)) errs.push('exchangeRate.usdPerEur must be > 0');
+  for (const k of ['retainers', 'individualPlans', 'enterprisePlans', 'platforms', 'partnerPrograms', 'crossSell', 'gates'] as const) {
     if (!Array.isArray(inputs[k])) errs.push(`${k} must be an array`);
   }
+  if (!inputs.services || !Array.isArray(inputs.services.lines)) errs.push('services.lines must be an array');
   if (errs.length) return errs;
 
   const seen = new Set<string>();
@@ -317,15 +430,12 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
     if (seen.has(ref)) errs.push(`duplicate line id: ${ref}`);
     seen.add(ref);
   }
-  const ch = (c: ChannelSplit, where: string) => {
-    if (!c) { errs.push(`${where}.channel is required`); return; }
-    share(c.directShare, `${where}.channel.directShare`);
-    if (c.partnerFeePct !== undefined && !(c.partnerFeePct >= 0 && c.partnerFeePct <= 100)) errs.push(`${where}.channel.partnerFeePct must be 0–100`);
-  };
   for (const r of inputs.retainers) {
     const w = `retainer:${r.id}`;
-    nonNeg(r.annualPrice, `${w}.annualPrice`);
-    if (!Number.isInteger(r.termMonths) || r.termMonths < 1) errs.push(`${w}.termMonths must be a whole number >= 1`);
+    cur(r.currency, `${w}.currency`);
+    price(r.annualPrice, `${w}.annualPrice`);
+    const tm = r.termYears * 12;
+    if (!(r.termYears > 0) || Math.abs(tm - Math.round(tm)) > 1e-9) errs.push(`${w}.termYears must be > 0 and come to whole months (got ${r.termYears})`);
     if (r.billing !== 'upfront' && r.billing !== 'monthly') errs.push(`${w}.billing must be 'upfront' or 'monthly'`);
     nonNeg(r.startingClients, `${w}.startingClients`);
     share(r.renewalRate, `${w}.renewalRate`);
@@ -333,19 +443,36 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
     share(r.hoursUtilisation, `${w}.hoursUtilisation`);
     ch(r.channel, w);
   }
-  for (const s of inputs.subscriptions) {
-    const w = `subscription:${s.id}`;
-    if (s.kind !== 'individual' && s.kind !== 'enterprise') errs.push(`${w}.kind must be 'individual' or 'enterprise'`);
-    nonNeg(s.pricePerSeatMonthly, `${w}.pricePerSeatMonthly`);
-    nonNeg(s.startingAccounts, `${w}.startingAccounts`);
-    if (!(s.seatsPerAccount > 0)) errs.push(`${w}.seatsPerAccount must be > 0`);
-    share(s.monthlyChurn, `${w}.monthlyChurn`);
-    nonNeg(s.monthlySeatExpansion, `${w}.monthlySeatExpansion`);
-    ch(s.channel, w);
+  for (const p of inputs.individualPlans) {
+    const w = `individual:${p.id}`;
+    cur(p.currency, `${w}.currency`);
+    price(p.price, `${w}.price`);
+    if (p.firstYearPrice !== undefined) price(p.firstYearPrice, `${w}.firstYearPrice`);
+    nonNeg(p.startingSubscribers, `${w}.startingSubscribers`);
+    if (p.billing === 'monthly') share(p.monthlyChurn, `${w}.monthlyChurn`);
+    else if (p.billing === 'yearly') share(p.renewalRate, `${w}.renewalRate`);
+    else errs.push(`${w}.billing must be 'monthly' or 'yearly'`);
+    ch(p.channel, w);
+  }
+  for (const p of inputs.enterprisePlans) {
+    const w = `enterprise:${p.id}`;
+    cur(p.currency, `${w}.currency`);
+    price(p.pricePerSeatMonthly, `${w}.pricePerSeatMonthly`);
+    for (const [i, d] of (p.volumeDiscounts || []).entries()) {
+      nonNeg(d.minSeats, `${w}.volumeDiscounts[${i}].minSeats`);
+      if (!(d.discountPct >= 0 && d.discountPct <= 100)) errs.push(`${w}.volumeDiscounts[${i}].discountPct must be 0–100`);
+    }
+    nonNeg(p.startingAccounts, `${w}.startingAccounts`);
+    nonNeg(p.startingSeatsPerAccount, `${w}.startingSeatsPerAccount`);
+    nonNeg(p.seatsPerNewAccount, `${w}.seatsPerNewAccount`);
+    share(p.monthlyChurn, `${w}.monthlyChurn`);
+    nonNeg(p.monthlySeatExpansion, `${w}.monthlySeatExpansion`);
+    ch(p.channel, w);
   }
   for (const p of inputs.platforms) {
     const w = `platform:${p.id}`;
-    nonNeg(p.pricePerTenantMonthly, `${w}.pricePerTenantMonthly`);
+    cur(p.currency, `${w}.currency`);
+    price(p.pricePerTenantMonthly, `${w}.pricePerTenantMonthly`);
     nonNeg(p.startingAccounts, `${w}.startingAccounts`);
     nonNeg(p.startingTenantsPerAccount, `${w}.startingTenantsPerAccount`);
     nonNeg(p.tenantsPerNewAccount, `${w}.tenantsPerNewAccount`);
@@ -353,20 +480,41 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
     share(p.monthlyChurn, `${w}.monthlyChurn`);
     ch(p.channel, w);
   }
-  for (const s of inputs.services) {
+  for (const p of inputs.partnerPrograms) {
+    const w = `partner:${p.id}`;
+    cur(p.currency, `${w}.currency`);
+    price(p.annualProgramFee, `${w}.annualProgramFee`);
+    price(p.annualFeePerNamedClient, `${w}.annualFeePerNamedClient`);
+    nonNeg(p.namedClientsPerPartner, `${w}.namedClientsPerPartner`);
+    nonNeg(p.startingPartners, `${w}.startingPartners`);
+    share(p.renewalRate, `${w}.renewalRate`);
+    if (p.billing !== 'upfront' && p.billing !== 'monthly') errs.push(`${w}.billing must be 'upfront' or 'monthly'`);
+    if (typeof p.recurring !== 'boolean') errs.push(`${w}.recurring must be true or false`);
+  }
+  const sv = inputs.services;
+  cur(sv.rates?.currency, 'services.rates.currency');
+  for (const k of ['business', 'afterHours', 'advisory'] as const) price(sv.rates?.[k], `services.rates.${k}`);
+  const c = sv.capacity;
+  if (!c) errs.push('services.capacity is required');
+  else {
+    cur(c.currency, 'services.capacity.currency');
+    nonNeg(c.billablePeople, 'services.capacity.billablePeople');
+    nonNeg(c.hoursPerPersonMonthly, 'services.capacity.hoursPerPersonMonthly');
+    share(c.targetUtilisation, 'services.capacity.targetUtilisation');
+    if (c.loadedCostPerPersonMonthly !== undefined) price(c.loadedCostPerPersonMonthly, 'services.capacity.loadedCostPerPersonMonthly');
+    for (const k of Object.keys(c.hiresByMonth || {})) if (!MONTH_RE.test(k)) errs.push(`services.capacity.hiresByMonth key must be 'YYYY-MM' (got ${k})`);
+  }
+  for (const s of sv.lines) {
     const w = `service:${s.id}`;
     if (!(s.hoursPerEngagement > 0)) errs.push(`${w}.hoursPerEngagement must be > 0`);
-    nonNeg(s.ratePerHour, `${w}.ratePerHour`);
+    const mx = s.hoursMix;
+    if (!mx) errs.push(`${w}.hoursMix is required`);
+    else {
+      for (const k of ['business', 'afterHours', 'advisory'] as const) share(mx[k], `${w}.hoursMix.${k}`);
+      if (Math.abs(mx.business + mx.afterHours + mx.advisory - 1) > 1e-6) errs.push(`${w}.hoursMix must sum to 1`);
+    }
     if (s.paymentLagMonths !== undefined && !(Number.isInteger(s.paymentLagMonths) && s.paymentLagMonths >= 0)) errs.push(`${w}.paymentLagMonths must be a whole number >= 0`);
     ch(s.channel, w);
-  }
-  const c = inputs.capacity;
-  if (!c) errs.push('capacity is required');
-  else {
-    nonNeg(c.billablePeople, 'capacity.billablePeople');
-    nonNeg(c.hoursPerPersonMonthly, 'capacity.hoursPerPersonMonthly');
-    share(c.targetUtilisation, 'capacity.targetUtilisation');
-    for (const k of Object.keys(c.hiresByMonth || {})) if (!MONTH_RE.test(k)) errs.push(`capacity.hiresByMonth key must be 'YYYY-MM' (got ${k})`);
   }
   for (const [i, x] of inputs.crossSell.entries()) {
     if (!seen.has(x.from)) errs.push(`crossSell[${i}].from: unknown line ${x.from}`);
@@ -379,193 +527,247 @@ export function validateMotionInputs(inputs: MotionInputs): string[] {
     if (!MONTH_RE.test(String(g.month))) errs.push(`gate ${g.id}: month must be 'YYYY-MM'`);
     if (g.op !== '>=' && g.op !== '<=') errs.push(`gate ${g.id}: op must be '>=' or '<='`);
     if (!g.ifMissed) errs.push(`gate ${g.id}: ifMissed action is required`);
+    if (g.line !== undefined) {
+      if (!seen.has(g.line)) errs.push(`gate ${g.id}: unknown line ${g.line}`);
+      if (!(LINE_GATE_METRICS as readonly string[]).includes(g.metric)) errs.push(`gate ${g.id}: line metric must be one of ${LINE_GATE_METRICS.join(', ')}`);
+    } else if (!(GLOBAL_GATE_METRICS as readonly string[]).includes(g.metric)) {
+      errs.push(`gate ${g.id}: metric must be one of ${GLOBAL_GATE_METRICS.join(', ')} (or set line)`);
+    }
   }
+  for (const [i, p] of (inputs.knownLargestAccountsARR || []).entries()) price(p, `knownLargestAccountsARR[${i}]`);
   return errs;
 }
 
-// ── the model ────────────────────────────────────────────────────────────────
+// ── cohort engine for recurring lines ────────────────────────────────────────
+
+interface Cohort {
+  start: number;
+  count: number;
+  /** Monthly price per unit at month m (reporting currency). */
+  price: (m: number) => number;
+  /** Seats / tenants / named clients per unit at month m. */
+  sub?: (m: number) => number;
+}
+
+interface CohortLine {
+  ref: string;
+  kind: LineKind;
+  recurring: boolean;
+  isAccount: boolean;
+  channel: ChannelSplit;
+  /** Term in months with renewal at each term end; null means monthly churn. */
+  term: number | null;
+  renewalRate: number;
+  monthlyChurn: number;
+  billing: Billing;
+  newUnits: Series;
+  newCohort: (m0: number) => Omit<Cohort, 'start' | 'count'>;
+  hoursPerUnitMonthly: number;
+  cohorts: Cohort[];
+}
 
 interface Arrival { total: number; fromRecurring: number }
 const AGG = '__aggregate__';
 
 export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActuals = {}, asOfMonth?: string): MotionResult {
   const errs = validateMotionInputs(inputs);
-  if (errs.length) throw new Error(`Invalid motion inputs:\n- ${errs.join('\n- ')}`);
+  if (errs.length) throw new Error(`Invalid model inputs:\n- ${errs.join('\n- ')}`);
 
   const N = inputs.months;
+  const rep = inputs.reportingCurrency;
+  const usdPerEur = inputs.exchangeRate.usdPerEur;
+  const fx = (amount: number, from: Currency | undefined) => {
+    const f = from ?? inputs.inputCurrency;
+    if (f === rep) return amount;
+    return f === 'EUR' ? amount * usdPerEur : amount / usdPerEur;
+  };
+  const P = (p: Price, c: Currency | undefined) => fx(midpoint(p), c);
   const labels = Array.from({ length: N }, (_, m) => monthLabel(inputs.planStartMonth, m));
   const kindOf = (ref: string) => ref.split(':')[0] as LineKind;
-  const isRecurringRef = (ref: string) => kindOf(ref) !== 'service';
-  const subById = new Map(inputs.subscriptions.map((s) => [`subscription:${s.id}`, s]));
-  const isAccountRef = (ref: string) => {
-    const k = kindOf(ref);
-    if (k === 'retainer' || k === 'platform') return true;
-    if (k === 'subscription') return subById.get(ref)!.kind === 'enterprise';
-    return false;
-  };
 
-  // Cross-sell arrivals, by target ref and month.
+  // ── build recurring lines ──
+  const lines: CohortLine[] = [];
+  const spreadTerm = (units: number, term: number, mk: (start: number) => Omit<Cohort, 'start' | 'count'>): Cohort[] =>
+    // Start dates two terms back keep every opening client past any first-year price, with renewals spread evenly.
+    Array.from({ length: term }, (_, k) => ({ start: -(k + 2 * term), count: units / term, ...mk(-(k + 2 * term)) }));
+
+  for (const r of inputs.retainers) {
+    const term = Math.round(r.termYears * 12);
+    const monthly = P(r.annualPrice, r.currency) / 12;
+    const mk = () => ({ price: () => monthly });
+    lines.push({
+      ref: `retainer:${r.id}`, kind: 'retainer', recurring: true, isAccount: true, channel: r.channel,
+      term, renewalRate: r.renewalRate, monthlyChurn: 0, billing: r.billing, newUnits: r.newClientsPerMonth,
+      newCohort: mk, hoursPerUnitMonthly: r.includedHoursPerYear / 12 * r.hoursUtilisation,
+      cohorts: spreadTerm(r.startingClients, term, mk),
+    });
+  }
+  for (const p of inputs.individualPlans) {
+    const div = p.billing === 'yearly' ? 12 : 1;
+    const regular = P(p.price, p.currency) / div;
+    const first = p.firstYearPrice !== undefined ? P(p.firstYearPrice, p.currency) / div : regular;
+    const mk = (start: number) => ({ price: (m: number) => (m - start < 12 ? first : regular) });
+    const yearly = p.billing === 'yearly';
+    lines.push({
+      ref: `individual:${p.id}`, kind: 'individual', recurring: true, isAccount: false, channel: p.channel,
+      term: yearly ? 12 : null, renewalRate: p.renewalRate ?? 1, monthlyChurn: p.monthlyChurn ?? 0,
+      billing: yearly ? 'upfront' : 'monthly', newUnits: p.newSubscribersPerMonth, newCohort: mk, hoursPerUnitMonthly: 0,
+      cohorts: yearly ? spreadTerm(p.startingSubscribers, 12, mk) : [{ start: -24, count: p.startingSubscribers, ...mk(-24) }],
+    });
+  }
+  for (const p of inputs.enterprisePlans) {
+    const list = P(p.pricePerSeatMonthly, p.currency);
+    const tiers = [...(p.volumeDiscounts || [])].sort((a, b) => b.minSeats - a.minSeats);
+    const perSeat = (seats: number) => list * (1 - (tiers.find((t) => seats >= t.minSeats)?.discountPct ?? 0) / 100);
+    const mk = (seats0: number, from: number) => {
+      const seats = (m: number) => seats0 * Math.pow(1 + p.monthlySeatExpansion, m - from);
+      return { price: (m: number) => seats(m) * perSeat(seats(m)), sub: seats };
+    };
+    lines.push({
+      ref: `enterprise:${p.id}`, kind: 'enterprise', recurring: true, isAccount: true, channel: p.channel,
+      term: null, renewalRate: 1, monthlyChurn: p.monthlyChurn, billing: 'monthly', newUnits: p.newAccountsPerMonth,
+      newCohort: (m0) => mk(p.seatsPerNewAccount, m0), hoursPerUnitMonthly: 0,
+      cohorts: [{ start: -1, count: p.startingAccounts, ...mk(p.startingSeatsPerAccount, -1) }],
+    });
+  }
+  for (const p of inputs.platforms) {
+    const perTenant = P(p.pricePerTenantMonthly, p.currency);
+    const mk = (t0: number, from: number) => {
+      const tenants = (m: number) => t0 * Math.pow(1 + p.monthlyTenantGrowth, m - from);
+      return { price: (m: number) => tenants(m) * perTenant, sub: tenants };
+    };
+    lines.push({
+      ref: `platform:${p.id}`, kind: 'platform', recurring: true, isAccount: true, channel: p.channel,
+      term: null, renewalRate: 1, monthlyChurn: p.monthlyChurn, billing: 'monthly', newUnits: p.newAccountsPerMonth,
+      newCohort: (m0) => mk(p.tenantsPerNewAccount, m0), hoursPerUnitMonthly: 0,
+      cohorts: [{ start: -1, count: p.startingAccounts, ...mk(p.startingTenantsPerAccount, -1) }],
+    });
+  }
+  for (const p of inputs.partnerPrograms) {
+    const monthly = (P(p.annualProgramFee, p.currency) + p.namedClientsPerPartner * P(p.annualFeePerNamedClient, p.currency)) / 12;
+    const mk = () => ({ price: () => monthly, sub: () => p.namedClientsPerPartner });
+    lines.push({
+      ref: `partner:${p.id}`, kind: 'partner', recurring: p.recurring, isAccount: false,
+      // Program fees are paid by partners: all partner channel, no partner fee.
+      channel: { directShare: 0, partnerFeePct: 0 },
+      term: 12, renewalRate: p.renewalRate, monthlyChurn: 0, billing: p.billing, newUnits: p.newPartnersPerMonth,
+      newCohort: mk, hoursPerUnitMonthly: 0, cohorts: spreadTerm(p.startingPartners, 12, mk),
+    });
+  }
+  const byRef = new Map(lines.map((l) => [l.ref, l]));
+  const isRecurringRef = (ref: string) => (kindOf(ref) === 'service' ? false : byRef.get(ref)!.recurring);
+  const isAccountRef = (ref: string) => byRef.get(ref)?.isAccount ?? false;
+
+  const sv = inputs.services;
+  const rate = {
+    business: P(sv.rates.business, sv.rates.currency),
+    afterHours: P(sv.rates.afterHours, sv.rates.currency),
+    advisory: P(sv.rates.advisory, sv.rates.currency),
+  };
+  const blended = (mx: HoursMix) => mx.business * rate.business + mx.afterHours * rate.afterHours + mx.advisory * rate.advisory;
+  const loadedCost = sv.capacity.loadedCostPerPersonMonthly !== undefined ? P(sv.capacity.loadedCostPerPersonMonthly, sv.capacity.currency) : 0;
+  const sortedHires = Object.entries(sv.capacity.hiresByMonth || {}).sort(([a], [b]) => (a < b ? -1 : 1));
+
   const arrivals = new Map<string, Arrival[]>();
   for (const ref of lineRefs(inputs)) arrivals.set(ref, Array.from({ length: N }, () => ({ total: 0, fromRecurring: 0 })));
-  // Multi-line account pools, keyed by the account-side line whose survival they follow.
   const pools = new Map<string, number>();
-  let startingPool = inputs.startingMultiLineAccounts || 0;
-  // Double counting: a client converting between two account lines is counted in both line totals.
   const dupPools = new Map<string, number>();
+  let startingPool = inputs.startingMultiLineAccounts || 0;
 
-  // ── opening state ──
-  const ret = inputs.retainers.map((r) => ({
-    r,
-    ref: `retainer:${r.id}`,
-    cohorts: Array.from({ length: r.termMonths }, (_, k) => ({ start: -k, count: r.startingClients / r.termMonths })),
-  }));
-  const subs = inputs.subscriptions.map((s) => ({ s, ref: `subscription:${s.id}`, accounts: s.startingAccounts, seats: s.startingAccounts * s.seatsPerAccount }));
-  const plats = inputs.platforms.map((p) => ({ p, ref: `platform:${p.id}`, accounts: p.startingAccounts, tenants: p.startingAccounts * p.startingTenantsPerAccount }));
-
-  const openingMRR =
-    sum(ret.map((x) => x.r.startingClients * x.r.annualPrice / 12)) +
-    sum(subs.map((x) => x.seats * x.s.pricePerSeatMonthly)) +
-    sum(plats.map((x) => x.tenants * x.p.pricePerTenantMonthly));
-
+  const openingMRR = sum(lines.filter((l) => l.recurring).map((l) => sum(l.cohorts.map((c) => c.count * c.price(-1)))));
   const cashSchedule = new Array(N).fill(0);
-  const serviceCashByLine = new Map(inputs.services.map((s) => [`service:${s.id}`, new Array(N).fill(0)]));
-  const sortedHires = Object.entries(inputs.capacity.hiresByMonth || {}).sort(([a], [b]) => (a < b ? -1 : 1));
-
+  const serviceCash = new Map(sv.lines.map((s) => [`service:${s.id}`, new Array(N).fill(0)]));
   const monthly: MotionMonth[] = [];
 
   for (let m = 0; m < N; m++) {
     const label = labels[m];
-    const lines: Record<string, LineMonth> = {};
-    let newMRR = 0, expansionMRR = 0, churnMRR = 0;
-    const newUnits = new Map<string, number>(); // source units for cross-sell
-    const survival = new Map<string, number>(); // this month's account survival per line
-    let acctBefore = 0, acctAfter = 0;
+    const rows: Record<string, LineMonth> = {};
+    let newMRR = 0, expansionMRR = 0, contractionMRR = 0, churnMRR = 0, retainerHours = 0;
+    let acctBefore = 0, acctAfter = 0, largestUnitARR = 0;
+    const newUnits = new Map<string, number>();
+    const survival = new Map<string, number>();
 
-    const mkLine = (ref: string, revenue: number, cash: number, channel: ChannelSplit, units: number, extra: Partial<LineMonth> = {}): LineMonth => {
+    const mkRow = (ref: string, recurring: boolean, revenue: number, cash: number, channel: ChannelSplit, units: number, extra: Partial<LineMonth> = {}): LineMonth => {
       const direct = revenue * channel.directShare;
       const partner = revenue - direct;
-      return { ref, kind: kindOf(ref), recurring: isRecurringRef(ref), revenue, cash, direct, partner, partnerFees: partner * (channel.partnerFeePct || 0) / 100, units, ...extra };
+      return { ref, kind: kindOf(ref), recurring, revenue, mrr: recurring ? revenue : 0, cash, direct, partner, partnerFees: partner * (channel.partnerFeePct || 0) / 100, units, ...extra };
     };
 
-    // ── retainers ──
-    let retainerHours = 0;
-    for (const x of ret) {
-      const { r } = x;
-      const before = sum(x.cohorts.map((c) => c.count));
+    // ── recurring lines ──
+    for (const L of lines) {
+      const before = sum(L.cohorts.map((c) => c.count));
       let cash = 0;
-      for (const c of x.cohorts) {
+      const termCash = (c: Cohort, from: number) => {
+        let s = 0;
+        for (let j = from; j < from + L.term!; j++) s += c.price(j);
+        return c.count * s;
+      };
+      for (const c of L.cohorts) {
         const age = m - c.start;
-        if (age > 0 && age % r.termMonths === 0) {
-          const lost = c.count * (1 - r.renewalRate);
-          churnMRR += lost * r.annualPrice / 12;
-          c.count -= lost;
-          if (r.billing === 'upfront') cash += c.count * r.annualPrice * r.termMonths / 12;
+        const pPrev = c.price(m - 1);
+        let lost = 0;
+        const renewing = L.term !== null && age > 0 && age % L.term === 0;
+        if (renewing) lost = c.count * (1 - L.renewalRate);
+        else if (L.term === null && age > 0) lost = c.count * L.monthlyChurn;
+        c.count -= lost;
+        if (L.recurring) {
+          churnMRR += lost * pPrev;
+          const d = c.count * (c.price(m) - pPrev);
+          if (d >= 0) expansionMRR += d; else contractionMRR -= d;
         }
+        if (renewing && L.billing === 'upfront') cash += termCash(c, m);
       }
-      const after = sum(x.cohorts.map((c) => c.count));
-      acctBefore += before; acctAfter += after;
-      survival.set(x.ref, before > 0 ? after / before : 1);
-      const arr = arrivals.get(x.ref)![m];
-      const added = at(r.newClientsPerMonth, m) + arr.total;
+      const after = sum(L.cohorts.map((c) => c.count));
+      if (L.isAccount) { acctBefore += before; acctAfter += after; }
+      survival.set(L.ref, before > EPS ? after / before : 1);
+
+      const arr = arrivals.get(L.ref)![m];
+      const added = at(L.newUnits, m) + arr.total;
       if (added > 0) {
-        x.cohorts.push({ start: m, count: added });
-        if (r.billing === 'upfront') cash += added * r.annualPrice * r.termMonths / 12;
+        const c: Cohort = { start: m, count: added, ...L.newCohort(m) };
+        L.cohorts.push(c);
+        const p0 = c.price(m);
+        if (L.recurring) {
+          expansionMRR += arr.fromRecurring * p0;
+          newMRR += (added - arr.fromRecurring) * p0;
+        }
+        if (L.billing === 'upfront') cash += termCash(c, m);
       }
-      expansionMRR += arr.fromRecurring * r.annualPrice / 12;
-      newMRR += (added - arr.fromRecurring) * r.annualPrice / 12;
-      newUnits.set(x.ref, added);
-      const active = after + added;
-      const revenue = active * r.annualPrice / 12;
-      if (r.billing === 'monthly') cash = revenue;
-      retainerHours += active * r.includedHoursPerYear / 12 * r.hoursUtilisation;
-      lines[x.ref] = mkLine(x.ref, revenue, cash, r.channel, active);
-    }
+      newUnits.set(L.ref, added);
 
-    // ── subscriptions ──
-    for (const x of subs) {
-      const { s } = x;
-      const spa = x.accounts > 0 ? x.seats / x.accounts : s.seatsPerAccount;
-      const lostAcc = x.accounts * s.monthlyChurn;
-      const lostSeats = lostAcc * spa;
-      churnMRR += lostSeats * s.pricePerSeatMonthly;
-      if (s.kind === 'enterprise') { acctBefore += x.accounts; acctAfter += x.accounts - lostAcc; }
-      survival.set(x.ref, 1 - s.monthlyChurn);
-      x.accounts -= lostAcc;
-      x.seats -= lostSeats;
-      const grow = x.seats * s.monthlySeatExpansion;
-      x.seats += grow;
-      expansionMRR += grow * s.pricePerSeatMonthly;
-      const arr = arrivals.get(x.ref)![m];
-      const added = at(s.newAccountsPerMonth, m) + arr.total;
-      x.accounts += added;
-      x.seats += added * s.seatsPerAccount;
-      expansionMRR += arr.fromRecurring * s.seatsPerAccount * s.pricePerSeatMonthly;
-      newMRR += (added - arr.fromRecurring) * s.seatsPerAccount * s.pricePerSeatMonthly;
-      newUnits.set(x.ref, added);
-      const revenue = x.seats * s.pricePerSeatMonthly;
-      lines[x.ref] = mkLine(x.ref, revenue, revenue, s.channel, x.accounts, { subUnits: x.seats });
-    }
-
-    // ── platform (per tenant) ──
-    let platformAccounts = 0, platformTenants = 0;
-    for (const x of plats) {
-      const { p } = x;
-      const tpa = x.accounts > 0 ? x.tenants / x.accounts : p.tenantsPerNewAccount;
-      const lostAcc = x.accounts * p.monthlyChurn;
-      const lostTenants = lostAcc * tpa;
-      churnMRR += lostTenants * p.pricePerTenantMonthly;
-      acctBefore += x.accounts; acctAfter += x.accounts - lostAcc;
-      survival.set(x.ref, 1 - p.monthlyChurn);
-      x.accounts -= lostAcc;
-      x.tenants -= lostTenants;
-      const grow = x.tenants * p.monthlyTenantGrowth;
-      x.tenants += grow;
-      expansionMRR += grow * p.pricePerTenantMonthly;
-      const arr = arrivals.get(x.ref)![m];
-      const added = at(p.newAccountsPerMonth, m) + arr.total;
-      x.accounts += added;
-      x.tenants += added * p.tenantsPerNewAccount;
-      expansionMRR += arr.fromRecurring * p.tenantsPerNewAccount * p.pricePerTenantMonthly;
-      newMRR += (added - arr.fromRecurring) * p.tenantsPerNewAccount * p.pricePerTenantMonthly;
-      newUnits.set(x.ref, added);
-      platformAccounts += x.accounts;
-      platformTenants += x.tenants;
-      const revenue = x.tenants * p.pricePerTenantMonthly;
-      lines[x.ref] = mkLine(x.ref, revenue, revenue, p.channel, x.accounts, { subUnits: x.tenants });
+      const units = sum(L.cohorts.map((c) => c.count));
+      const revenue = sum(L.cohorts.map((c) => c.count * c.price(m)));
+      const subUnits = L.cohorts[0]?.sub ? sum(L.cohorts.map((c) => c.count * c.sub!(m))) : undefined;
+      if (L.billing === 'monthly') cash = revenue;
+      retainerHours += units * L.hoursPerUnitMonthly;
+      if (L.isAccount) for (const c of L.cohorts) if (c.count > EPS) largestUnitARR = Math.max(largestUnitARR, c.price(m) * 12);
+      rows[L.ref] = mkRow(L.ref, L.recurring, revenue, cash, L.channel, units, subUnits !== undefined ? { subUnits } : {});
     }
 
     // ── services, capped by billable capacity ──
-    let people = inputs.capacity.billablePeople;
+    let people = sv.capacity.billablePeople;
     for (const [k, v] of sortedHires) if (k <= label) people += v;
     people = Math.max(0, people);
-    const allHours = people * inputs.capacity.hoursPerPersonMonthly;
-    const available = allHours * inputs.capacity.targetUtilisation;
+    const allHours = people * sv.capacity.hoursPerPersonMonthly;
+    const available = allHours * sv.capacity.targetUtilisation;
     const retainerServed = Math.min(retainerHours, available);
     let remaining = available - retainerServed;
     let serviceDemand = 0, serviceServed = 0;
-    for (const s of inputs.services) {
+    for (const s of sv.lines) {
       const ref = `service:${s.id}`;
       const arr = arrivals.get(ref)![m];
-      const demandEng = at(s.engagementsPerMonth, m) + arr.total;
-      const demandHours = demandEng * s.hoursPerEngagement;
+      const demandHours = (at(s.engagementsPerMonth, m) + arr.total) * s.hoursPerEngagement;
       const served = Math.min(demandHours, remaining);
       remaining -= served;
       serviceDemand += demandHours;
       serviceServed += served;
-      const servedEng = served / s.hoursPerEngagement;
-      newUnits.set(ref, servedEng);
-      const revenue = served * s.ratePerHour;
+      newUnits.set(ref, served / s.hoursPerEngagement);
+      const revenue = served * blended(s.hoursMix);
       const lag = s.paymentLagMonths || 0;
-      if (m + lag < N) {
-        cashSchedule[m + lag] += revenue;
-        serviceCashByLine.get(ref)![m + lag] += revenue;
-      }
-      lines[ref] = mkLine(ref, revenue, 0, s.channel, servedEng, { demandHours, servedHours: served });
+      if (m + lag < N) { cashSchedule[m + lag] += revenue; serviceCash.get(ref)![m + lag] += revenue; }
+      rows[ref] = mkRow(ref, false, revenue, 0, s.channel, served / s.hoursPerEngagement, { demandHours, servedHours: served });
     }
-    for (const s of inputs.services) {
-      const ref = `service:${s.id}`;
-      lines[ref].cash = serviceCashByLine.get(ref)![m];
-    }
+    for (const s of sv.lines) rows[`service:${s.id}`].cash = serviceCash.get(`service:${s.id}`)![m];
 
     // ── cross-sell: schedule arrivals (lag >= 1, so never this month) ──
     for (const x of inputs.crossSell) {
@@ -574,14 +776,11 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
       if (units <= 0 || t >= N) continue;
       const a = arrivals.get(x.to)![t];
       a.total += units;
-      if (isRecurringRef(x.from)) a.fromRecurring += units;
+      if (isRecurringRef(x.from) && isAccountRef(x.from)) a.fromRecurring += units;
     }
 
-    // ── multi-line accounts ──
-    // Pools decay with the survival of the account line they sit in. Accounts that
-    // only sit in a service line (a recurring client buying a service) and the
-    // starting pool follow aggregate account survival.
-    const aggSurvival = acctBefore > 0 ? acctAfter / acctBefore : 1;
+    // ── accounts holding two or more lines ──
+    const aggSurvival = acctBefore > EPS ? acctAfter / acctBefore : 1;
     startingPool *= aggSurvival;
     for (const [ref, v] of pools) pools.set(ref, v * (ref === AGG ? aggSurvival : survival.get(ref) ?? 1));
     for (const [ref, v] of dupPools) dupPools.set(ref, v * (survival.get(ref) ?? 1));
@@ -590,48 +789,45 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
       if (arr.total <= 0) continue;
       if (isAccountRef(ref)) {
         // Converted into an account line: the client now holds two or more lines.
-        // From a recurring source, the same client is also in the source line's count.
+        // From another account line, the same client is also in that line's count.
         pools.set(ref, (pools.get(ref) || 0) + arr.total);
         dupPools.set(ref, (dupPools.get(ref) || 0) + arr.fromRecurring);
       } else if (arr.fromRecurring > 0) {
-        // A recurring client bought a service: multi-line, not a new account.
+        // An account client bought a service or individual plan: multi-line, not a new account.
         pools.set(AGG, (pools.get(AGG) || 0) + arr.fromRecurring);
       }
-      // Service → service conversions involve no recurring account and are not counted.
     }
 
-    const retainerClients = sum(ret.map((x) => lines[x.ref].units));
-    const enterpriseAccounts = sum(subs.filter((x) => x.s.kind === 'enterprise').map((x) => x.accounts));
-    const grossAccounts = retainerClients + enterpriseAccounts + platformAccounts;
-    const dup = sum([...dupPools.values()]);
-    const distinctAccounts = Math.max(0, grossAccounts - dup);
+    const R = Object.values(rows);
+    const tot = (k: LineKind, f: (l: LineMonth) => number) => sum(R.filter((l) => l.kind === k).map(f));
+    const retainerClients = tot('retainer', (l) => l.units);
+    const enterpriseAccounts = tot('enterprise', (l) => l.units);
+    const platformAccounts = tot('platform', (l) => l.units);
+    const distinctAccounts = Math.max(0, retainerClients + enterpriseAccounts + platformAccounts - sum([...dupPools.values()]));
     const multiLineAccounts = Math.min(distinctAccounts, startingPool + sum([...pools.values()]));
 
-    // ── totals ──
-    const L = Object.values(lines);
-    const recurringRevenue = sum(L.filter((l) => l.recurring).map((l) => l.revenue));
-    const nonRecurringRevenue = sum(L.filter((l) => !l.recurring).map((l) => l.revenue));
-    const recurringCash = sum(L.filter((l) => l.recurring).map((l) => l.cash));
+    const recurringRevenue = sum(R.filter((l) => l.recurring).map((l) => l.revenue));
+    const nonRecurringRevenue = sum(R.filter((l) => !l.recurring).map((l) => l.revenue));
     const mrr = recurringRevenue;
-    const deliveryCost = people * (inputs.capacity.loadedCostPerPersonMonthly || 0);
-
     const row: MotionMonth = {
-      index: m, month: label, lines,
+      index: m, month: label, lines: rows,
       recurringRevenue, nonRecurringRevenue, revenue: recurringRevenue + nonRecurringRevenue,
-      cash: recurringCash + cashSchedule[m],
-      mrr, arr: mrr * 12, newMRR, expansionMRR, churnMRR,
-      direct: sum(L.map((l) => l.direct)), partner: sum(L.map((l) => l.partner)), partnerFees: sum(L.map((l) => l.partnerFees)),
+      cash: sum(R.filter((l) => l.kind !== 'service').map((l) => l.cash)) + cashSchedule[m],
+      mrr, arr: mrr * 12, newMRR, expansionMRR, contractionMRR, churnMRR,
+      direct: sum(R.map((l) => l.direct)), partner: sum(R.map((l) => l.partner)), partnerFees: sum(R.map((l) => l.partnerFees)),
       billablePeople: people, availableHours: available, retainerHours, retainerHoursShortfall: retainerHours - retainerServed,
       serviceDemandHours: serviceDemand, servedHours: retainerServed + serviceServed, unservedHours: serviceDemand - serviceServed,
       utilisation: allHours > 0 ? (retainerServed + serviceServed) / allHours : 0,
-      deliveryCost,
-      retainerClients, enterpriseAccounts, platformAccounts, platformTenants,
-      multiLineAccounts, multiLineShare: distinctAccounts > 0 ? multiLineAccounts / distinctAccounts : 0,
+      deliveryCost: people * loadedCost,
+      retainerClients, individualSubscribers: tot('individual', (l) => l.units),
+      enterpriseAccounts, enterpriseSeats: tot('enterprise', (l) => l.subUnits || 0),
+      platformAccounts, platformTenants: tot('platform', (l) => l.subUnits || 0), partners: tot('partner', (l) => l.units),
+      multiLineAccounts, multiLineShare: distinctAccounts > EPS ? multiLineAccounts / distinctAccounts : 0,
+      largestClientShareOfARR: mrr > 0 ? Math.min(1, largestUnitARR / (mrr * 12)) : 0,
       ttmMonths: 0, revenueTTM: 0, recurringRevenueTTM: 0, nonRecurringRevenueTTM: 0, cashTTM: 0, recurringShareTTM: 0, partnerShareTTM: 0,
       grr: null, nrr: null, arrGrowth: null,
     };
 
-    // ── trailing twelve months ──
     const win = [...monthly.slice(Math.max(0, m - 11)), row];
     row.ttmMonths = win.length;
     row.revenueTTM = sum(win.map((w) => w.revenue));
@@ -641,21 +837,20 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
     row.recurringShareTTM = row.revenueTTM > 0 ? row.recurringRevenueTTM / row.revenueTTM : 0;
     row.partnerShareTTM = row.revenueTTM > 0 ? sum(win.map((w) => w.partner)) / row.revenueTTM : 0;
     if (m >= 11) {
-      // Flow-based retention: churn and expansion over the window against MRR at the window start.
-      // Approximation: churn of accounts won inside the window also counts, so GRR reads slightly low.
+      // Flow-based retention against MRR at the window start. Churn of accounts won
+      // inside the window also counts, so GRR reads slightly low.
       const baseMRR = m === 11 ? openingMRR : monthly[m - 12].mrr;
       if (baseMRR > 0) {
-        const churn = sum(win.map((w) => w.churnMRR));
+        const lost = sum(win.map((w) => w.churnMRR + w.contractionMRR));
         const exp = sum(win.map((w) => w.expansionMRR));
-        row.grr = (baseMRR - churn) / baseMRR;
-        row.nrr = (baseMRR - churn + exp) / baseMRR;
+        row.grr = (baseMRR - lost) / baseMRR;
+        row.nrr = (baseMRR - lost + exp) / baseMRR;
         row.arrGrowth = row.arr / (baseMRR * 12) - 1;
       }
     }
     monthly.push(row);
   }
 
-  // ── years ──
   const years: MotionYear[] = [];
   for (const row of monthly) {
     const y = Number(row.month.slice(0, 4));
@@ -674,76 +869,62 @@ export function computeRevenueMotion(inputs: MotionInputs, actuals: MotionActual
 
   // ── exit view ──
   const last = monthly[N - 1];
-  const exit = exitView(inputs, last, monthly);
+  let largest = last.largestClientShareOfARR;
+  let top5 = 0;
+  let source: ExitView['concentrationSource'] = 'model-estimate';
+  let note = 'Estimated from the model: every client in a cohort is the same size (tier price, seats, tenants). Real clients vary, so this understates concentration. Pass knownLargestAccountsARR for a true figure.';
+  if (inputs.knownLargestAccountsARR && inputs.knownLargestAccountsARR.length) {
+    const k = inputs.knownLargestAccountsARR.map((p) => P(p, undefined)).sort((a, b) => b - a);
+    largest = last.arr > 0 ? k[0] / last.arr : 0;
+    top5 = last.arr > 0 ? sum(k.slice(0, 5)) / last.arr : 0;
+    source = 'known';
+    note = 'From knownLargestAccountsARR against modelled ARR.';
+  } else if (last.arr > 0) {
+    const buckets: Array<[number, number]> = [];
+    for (const L of lines) if (L.isAccount) for (const c of L.cohorts) if (c.count > EPS) buckets.push([c.price(N - 1) * 12, c.count]);
+    buckets.sort((a, b) => b[0] - a[0]);
+    let left = 5;
+    for (const [v, n] of buckets) { const take = Math.min(n, left); top5 += take * v; left -= take; if (left <= EPS) break; }
+    top5 = Math.min(1, top5 / last.arr);
+  }
 
   return {
-    currency: inputs.currency,
+    reportingCurrency: rep,
     label: inputs.label,
     monthly,
     years,
-    exit,
+    exit: {
+      month: last.month, arr: last.arr, revenueTTM: last.revenueTTM, cashTTM: last.cashTTM,
+      recurringShareTTM: last.recurringShareTTM, grr: last.grr, nrr: last.nrr, arrGrowth: last.arrGrowth,
+      largestClientShareOfARR: largest, top5ShareOfARR: top5, concentrationSource: source, concentrationNote: note,
+      multiLineShare: last.multiLineShare,
+    },
     gates: checkGates({ monthly }, inputs.gates, actuals, asOfMonth),
     opening: { mrr: openingMRR, arr: openingMRR * 12 },
   };
 }
 
-function exitView(inputs: MotionInputs, last: MotionMonth, monthly: MotionMonth[]): ExitView {
-  let topClientShare = 0, top5Share = 0;
-  let source: ExitView['concentrationSource'] = 'model-estimate';
-  let note = 'Estimated from average account size per line (retainer tier price, enterprise seats, platform tenants, served engagements over the trailing window). Real accounts vary in size, so this understates concentration. Pass knownTopAccountsAnnual to use actual figures.';
-  const ttm = last.revenueTTM;
-  // Annualise the trailing window when the plan is shorter than 12 months.
-  const annualRevenue = last.ttmMonths > 0 ? ttm * 12 / last.ttmMonths : 0;
-
-  if (inputs.knownTopAccountsAnnual && inputs.knownTopAccountsAnnual.length) {
-    const k = [...inputs.knownTopAccountsAnnual].sort((a, b) => b - a);
-    topClientShare = annualRevenue > 0 ? k[0] / annualRevenue : 0;
-    top5Share = annualRevenue > 0 ? sum(k.slice(0, 5)) / annualRevenue : 0;
-    source = 'known';
-    note = 'From knownTopAccountsAnnual against annualised trailing revenue.';
-  } else if (annualRevenue > 0) {
-    // Buckets of (annual value per account, number of accounts).
-    const buckets: Array<[number, number]> = [];
-    for (const l of Object.values(last.lines)) {
-      if (l.kind === 'retainer' && l.units > 0) buckets.push([l.revenue * 12 / l.units, Math.floor(l.units)]);
-      if (l.kind === 'platform' && l.units > 0) buckets.push([l.revenue * 12 / l.units, Math.floor(l.units)]);
-      if (l.kind === 'subscription' && l.units > 0) {
-        const seg = inputs.subscriptions.find((s) => `subscription:${s.id}` === l.ref)!;
-        if (seg.kind === 'enterprise') buckets.push([l.revenue * 12 / l.units, Math.floor(l.units)]);
-      }
-    }
-    const win = monthly.slice(Math.max(0, monthly.length - 12));
-    for (const s of inputs.services) {
-      const ref = `service:${s.id}`;
-      const eng = sum(win.map((w) => w.lines[ref].units));
-      if (eng > 0) buckets.push([s.hoursPerEngagement * s.ratePerHour, Math.floor(eng)]);
-    }
-    buckets.sort((a, b) => b[0] - a[0]);
-    let taken = 0, top5 = 0;
-    for (const [v, n] of buckets) {
-      const take = Math.min(n, 5 - taken);
-      top5 += take * v; taken += take;
-      if (taken >= 5) break;
-    }
-    topClientShare = buckets.length ? Math.min(1, buckets[0][0] / annualRevenue) : 0;
-    top5Share = Math.min(1, top5 / annualRevenue);
+/** Read a gate's metric from the plan at month index i (whole business, or one line). */
+function gateValue(monthly: MotionMonth[], i: number, g: Gate): number | null {
+  const row = monthly[i];
+  if (!g.line) {
+    const v = (row as unknown as Record<string, unknown>)[g.metric];
+    return typeof v === 'number' ? v : null;
   }
-
-  return {
-    month: last.month,
-    arr: last.arr,
-    revenueTTM: ttm,
-    cashTTM: last.cashTTM,
-    recurringShareTTM: last.recurringShareTTM,
-    grr: last.grr,
-    nrr: last.nrr,
-    arrGrowth: last.arrGrowth,
-    topClientShare,
-    top5Share,
-    concentrationSource: source,
-    concentrationNote: note,
-    multiLineShare: last.multiLineShare,
-  };
+  const l = row.lines[g.line];
+  if (!l) return null;
+  const win = monthly.slice(Math.max(0, i - 11), i + 1).map((r) => r.lines[g.line!]);
+  switch (g.metric) {
+    case 'revenue': return l.revenue;
+    case 'mrr': return l.mrr;
+    case 'arr': return l.mrr * 12;
+    case 'cash': return l.cash;
+    case 'units': return l.units;
+    case 'subUnits': return l.subUnits ?? null;
+    case 'revenueTTM': return sum(win.map((x) => x.revenue));
+    case 'cashTTM': return sum(win.map((x) => x.cash));
+    default: return null;
+  }
 }
 
 /**
@@ -754,11 +935,11 @@ function exitView(inputs: MotionInputs, last: MotionMonth, monthly: MotionMonth[
 export function checkGates(result: Pick<MotionResult, 'monthly'>, gates: Gate[], actuals: MotionActuals = {}, asOfMonth?: string): GateResult[] {
   const ok = (v: number, g: Gate) => (g.op === '>=' ? v >= g.target : v <= g.target);
   return gates.map((g) => {
-    const row = result.monthly.find((r) => r.month === g.month);
-    const raw = row ? (row as unknown as Record<string, unknown>)[g.metric] : undefined;
-    const planValue = typeof raw === 'number' ? raw : null;
-    const planStatus: GateResult['planStatus'] = !row ? 'out-of-horizon' : planValue !== null && ok(planValue, g) ? 'meets' : 'misses';
-    const a = actuals[g.month]?.[g.metric];
+    const i = result.monthly.findIndex((r) => r.month === g.month);
+    const planValue = i < 0 ? null : gateValue(result.monthly, i, g);
+    const planStatus: GateResult['planStatus'] = i < 0 ? 'out-of-horizon' : planValue !== null && ok(planValue, g) ? 'meets' : 'misses';
+    const key = g.line ? `${g.line}.${g.metric}` : g.metric;
+    const a = actuals[g.month]?.[key];
     const actualValue = typeof a === 'number' ? a : null;
     let actualStatus: GateResult['actualStatus'];
     if (actualValue !== null) actualStatus = ok(actualValue, g) ? 'pass' : 'miss';
