@@ -22,3 +22,11 @@ heretics-site/
 # Font binaries — never track (licensing; see font-migration-plan)
 *.otf
 *.ttf
+
+# Real company inputs, actuals and results never live in this repo.
+# Keep them outside it; the motion runner refuses in-repo paths except samples/.
+*.private.json
+*.local.json
+/private/
+/inputs/
+/actuals/

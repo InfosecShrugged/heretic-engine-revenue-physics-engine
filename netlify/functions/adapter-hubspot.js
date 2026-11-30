@@ -19,8 +19,10 @@ export default async (req) => {
     return new Response(JSON.stringify({ error: 'POST required' }), { status: 405 });
   }
 
-  const { action, dateRange, config } = await req.json();
-  const token = process.env.HUBSPOT_ACCESS_TOKEN || config?.token;
+  const { action, dateRange } = await req.json();
+  // Token from the server environment only. A token in the request body is
+  // ignored: it would let any caller point this function at any HubSpot portal.
+  const token = process.env.HUBSPOT_ACCESS_TOKEN;
 
   if (!token) {
     return new Response(JSON.stringify({ 
